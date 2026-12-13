@@ -90,6 +90,11 @@ public final class TrainNavGrid {
     private final Map<Integer, String> doorKeys = new ConcurrentHashMap<>();
     /** Base positions of vertical ladders discovered during sampling (for roof climbs). */
     private final Set<BlockPos> ladderBases = ConcurrentHashMap.newKeySet();
+    /** Dynamic wagon landmark anchors discovered during sampling (bar, dining, cabins, outside). */
+    private final Set<BlockPos> barAnchors = ConcurrentHashMap.newKeySet();
+    private final Set<BlockPos> diningAnchors = ConcurrentHashMap.newKeySet();
+    private final Set<BlockPos> cabinAnchors = ConcurrentHashMap.newKeySet();
+    private final Set<BlockPos> outsideAnchors = ConcurrentHashMap.newKeySet();
     /** Connected component id per cell (0 = unassigned/blocked, >0 = reachable island). */
     private volatile int[] components;
     private volatile int componentCount;
@@ -420,6 +425,98 @@ public final class TrainNavGrid {
         return List.copyOf(ladderBases);
     }
 
+    /** Describe which wagon/zone {@code pos} is in (passed as context to the LLM). */
+    public String describeArea(BlockPos pos) {
+        if (pos == null) return "train";
+        if (pos.getY() >= minY + 8) return "roof";
+        double bestSq = 14.0 * 14.0;
+        String best = "corridor";
+        for (BlockPos p : barAnchors) {
+            double d = p.getSquaredDistance(pos);
+            if (d < bestSq) { bestSq = d; best = "bar"; }
+        }
+        for (BlockPos p : diningAnchors) {
+            double d = p.getSquaredDistance(pos);
+            if (d < bestSq) { bestSq = d; best = "dining"; }
+        }
+        for (BlockPos p : cabinAnchors) {
+            double d = p.getSquaredDistance(pos);
+            if (d < bestSq) { bestSq = d; best = "cabins"; }
+        }
+        for (BlockPos p : outsideAnchors) {
+            double d = p.getSquaredDistance(pos);
+            if (d < bestSq) { bestSq = d; best = "outside"; }
+        }
+        return best;
+    }
+
+    /**
+     * Resolve a spoken wagon landmark name ({@code bar}, {@code dining}, {@code cabins},
+     * {@code outside}, {@code front}, {@code back}) into a reachable walkable cell from {@code from}.
+     */
+    public BlockPos findLandmarkFrom(String rawTag, BlockPos from, boolean allowRoof) {
+        if (rawTag == null || rawTag.isBlank()) return null;
+        String tag = rawTag.trim().toLowerCase(Locale.ROOT);
+        BlockPos start = nearestWalkable(from, 3);
+        int myComp = start != null ? componentAt(start) : 0;
+
+        if (tag.contains("front") || tag.contains("engine") || tag.contains("head")) {
+            return findExtremeReachable(myComp, allowRoof, true);
+        }
+        if (tag.contains("back") || tag.contains("rear") || tag.contains("tail") || tag.contains("caboose")) {
+            return findExtremeReachable(myComp, allowRoof, false);
+        }
+
+        Set<BlockPos> anchors;
+        if (tag.contains("bar") || tag.contains("drink")) {
+            anchors = barAnchors;
+        } else if (tag.contains("din") || tag.contains("lounge") || tag.contains("food") || tag.contains("restaurant")) {
+            anchors = diningAnchors.isEmpty() ? barAnchors : diningAnchors;
+        } else if (tag.contains("cabin") || tag.contains("room") || tag.contains("bed") || tag.contains("sleep")) {
+            anchors = cabinAnchors;
+        } else if (tag.contains("out") || tag.contains("air") || tag.contains("cargo") || tag.contains("flat")) {
+            anchors = outsideAnchors;
+        } else {
+            return null;
+        }
+        if (anchors.isEmpty()) return null;
+
+        // Pick a reachable walkable cell near the anchor cluster (preferring another car if we're already right on one)
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (BlockPos anchor : anchors) {
+            BlockPos snap = nearestWalkable(anchor, 4);
+            if (snap == null) continue;
+            if (!allowRoof && (flagsAt(snap.getX(), snap.getY(), snap.getZ()) & F_ROOF) != 0) continue;
+            if (myComp != 0 && componentAt(snap) != myComp) continue;
+            double d = Math.sqrt(snap.getSquaredDistance(from));
+            // Prefer moving at least 6 blocks if possible so "check the other cabin/bar" actually travels
+            double score = d < 4.0 ? d + 40.0 : d;
+            if (score < bestScore) {
+                bestScore = score;
+                best = snap;
+            }
+        }
+        return best;
+    }
+
+    private BlockPos findExtremeReachable(int myComp, boolean allowRoof, boolean wantMaxX) {
+        BlockPos best = null;
+        int bestX = wantMaxX ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        for (int idx = 0; idx < cells.length; idx++) {
+            byte f = cells[idx];
+            if ((f & F_WALKABLE) == 0) continue;
+            if (!allowRoof && (f & F_ROOF) != 0) continue;
+            if (myComp != 0 && components != null && components[idx] != myComp) continue;
+            BlockPos p = posOf(idx);
+            if (wantMaxX ? p.getX() > bestX : p.getX() < bestX) {
+                bestX = p.getX();
+                best = p;
+            }
+        }
+        return best;
+    }
+
     public BlockPos nearestRoofFrom(BlockPos from) {
         BlockPos start = nearestWalkable(from, 3);
         int myComp = start != null ? componentAt(start) : 0;
@@ -456,6 +553,17 @@ public final class TrainNavGrid {
             BlockPos feet = new BlockPos(x, y, z);
             BlockState state = world.getBlockState(feet);
             int idx = index(x, y, z);
+
+            if (state.getBlock() instanceof dev.doctor4t.wathe.block.BarBlock
+                    || state.getBlock() instanceof dev.doctor4t.wathe.block.BarStoolBlock
+                    || state.getBlock() instanceof dev.doctor4t.wathe.block.DrinkTrayBlock) {
+                barAnchors.add(feet.toImmutable());
+            } else if (state.getBlock() instanceof dev.doctor4t.wathe.block.FoodPlatterBlock
+                    || state.getBlock() instanceof dev.doctor4t.wathe.block.LoungeCouch) {
+                diningAnchors.add(feet.toImmutable());
+            } else if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrimmedBedBlock) {
+                cabinAnchors.add(feet.toImmutable());
+            }
 
             if (state.getBlock() instanceof net.minecraft.block.LadderBlock) {
                 BlockState below = world.getBlockState(feet.down());
@@ -514,6 +622,9 @@ public final class TrainNavGrid {
             if (hasFurnitureNeighbour(world, x, y, z)) flags |= F_FURNITURE;
             cells[idx] = flags;
             walkableCount++;
+            if ((flags & F_ROOF) == 0 && world.isSkyVisible(feet.up())) {
+                outsideAnchors.add(feet.toImmutable());
+            }
         }
     }
     // ------------------------------------------------------------------ sampling helpers

@@ -101,6 +101,12 @@ public class BotController {
     private boolean roofAmbushOnly;
     private int roofTimerTicks;
 
+    // LLM-driven social/investigation directives (from [ACTION:...] tags)
+    private UUID llmFollowId;
+    private int llmFollowTicks;
+    private Vec3d llmInvestigatePos;
+    private int llmInvestigateTicks;
+
     // Seat re-sit guard: after leaving a seat (timer expiry OR forced dismount,
     // e.g. a killer breaking off a stalk) the bot remembers it and ignores both
     // that seat and new SIT_LOUNGE goals for a short cooldown while it walks away.
@@ -164,6 +170,10 @@ public class BotController {
         this.roofPhase = RoofPhase.NONE;
         this.roofRoute = null;
         this.roofTimerTicks = 0;
+        this.llmFollowId = null;
+        this.llmFollowTicks = 0;
+        this.llmInvestigatePos = null;
+        this.llmInvestigateTicks = 0;
         this.navGoal = null;
         this.buriedSamples = 0;
         this.lastSneakState.clear();
@@ -229,6 +239,10 @@ public class BotController {
         this.roofPhase = RoofPhase.NONE;
         this.roofRoute = null;
         this.roofTimerTicks = 0;
+        this.llmFollowId = null;
+        this.llmFollowTicks = 0;
+        this.llmInvestigatePos = null;
+        this.llmInvestigateTicks = 0;
         this.goalTimerTicks = 0;
         this.seated = false;
         this.lastSeatPos = null;
@@ -329,6 +343,12 @@ public class BotController {
         // Active exterior roof-climb / ledge-ambush state machine overrides normal behavior
         if (roofPhase != RoofPhase.NONE) {
             tickRoofRoute();
+            return;
+        }
+
+        // Active LLM-chosen directive (following a player or heading to inspect a reported wagon),
+        // yielding immediately if we spot a knife threat or an unseen corpse at the scene!
+        if (tickLlmDirective()) {
             return;
         }
 
@@ -1326,6 +1346,108 @@ public class BotController {
                 if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
             }
         }
+    }
+
+    public String currentAreaName() {
+        TrainNavGrid grid = NavGridManager.get();
+        return grid != null && grid.isComplete() ? grid.describeArea(bot.getBlockPos()) : "train";
+    }
+
+    /** Called on server thread when the bot's LLM chooses {@code [ACTION:FOLLOW]}. */
+    public boolean applyLlmFollow(ServerPlayerEntity leader, int durationTicks) {
+        if (leader == null || !leader.isAlive() || leader.isSpectator()) return false;
+        long now = bot.getServerWorld().getTime();
+        // Cautious non-killers refuse to follow someone they already suspect is a killer!
+        if ((role == null || !role.canUseKiller()) && memory.isSuspectedKiller(leader.getUuid(), now)) {
+            applyLlmBackAway(leader.getPos());
+            return false;
+        }
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        llmInvestigatePos = null;
+        llmInvestigateTicks = 0;
+        llmFollowId = leader.getUuid();
+        llmFollowTicks = durationTicks;
+        return true;
+    }
+
+    /** Called on server thread when the bot's LLM chooses {@code [ACTION:GOTO_CAR=<tag>]}. */
+    public boolean applyLlmGotoLandmark(String carTag) {
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return false;
+        BlockPos dest = grid.findLandmarkFrom(carTag, bot.getBlockPos(), canUseRoof());
+        if (dest == null) return false;
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        llmFollowId = null;
+        llmFollowTicks = 0;
+        llmInvestigatePos = new Vec3d(dest.getX() + 0.5, dest.getY(), dest.getZ() + 0.5);
+        llmInvestigateTicks = 20 * 28; // up to 28s travel/check
+        moveTo(llmInvestigatePos, personality.curiosity > 0.55f);
+        return true;
+    }
+
+    /** Called on server thread when the bot's LLM chooses {@code [ACTION:BACK_AWAY]}. */
+    public void applyLlmBackAway(Vec3d threatPos) {
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        llmFollowId = null;
+        llmFollowTicks = 0;
+        Vec3d away = bot.getPos().subtract(threatPos);
+        if (away.horizontalLengthSquared() < 0.01) {
+            away = new Vec3d(random.nextBoolean() ? 1.0 : -1.0, 0, 0);
+        }
+        Vec3d dir = new Vec3d(away.x, 0, away.z).normalize().multiply(9.0);
+        llmInvestigatePos = bot.getPos().add(dir);
+        llmInvestigateTicks = 20 * 6;
+        moveTo(llmInvestigatePos, true);
+    }
+
+    private boolean tickLlmDirective() {
+        // Yield immediately to role behavior if a visible knife or unseen body appears!
+        if (memory.nearestUnseenBody() != null || memory.nearestVisibleKnifeHolder(bot).isPresent()) {
+            llmFollowId = null;
+            llmFollowTicks = 0;
+            llmInvestigatePos = null;
+            llmInvestigateTicks = 0;
+            return false;
+        }
+        if (llmFollowTicks > 0 && llmFollowId != null) {
+            llmFollowTicks--;
+            ServerPlayerEntity leader = bot.getServer().getPlayerManager().getPlayer(llmFollowId);
+            if (leader == null || !leader.isAlive() || leader.isSpectator()
+                    || memory.isSuspectedKiller(llmFollowId, bot.getServerWorld().getTime())) {
+                llmFollowId = null;
+                llmFollowTicks = 0;
+                return false;
+            }
+            double dSq = bot.squaredDistanceTo(leader);
+            if (dSq > 3.2 * 3.2) {
+                if (!steering.hasTarget() || steering.target().squaredDistanceTo(leader.getPos()) > 4.0) {
+                    moveTo(leader.getPos(), dSq > 9.0 * 9.0);
+                }
+                steering.tick();
+            } else {
+                steering.stop();
+                steering.face(leader.getEyePos());
+            }
+            if (llmFollowTicks == 0) llmFollowId = null;
+            return true;
+        }
+        if (llmInvestigateTicks > 0 && llmInvestigatePos != null) {
+            llmInvestigateTicks--;
+            if (bot.squaredDistanceTo(llmInvestigatePos) <= 2.4 * 2.4 || steering.tick()) {
+                // Reached the reported wagon — scan right away and hand back to normal behavior!
+                memory.scan(bot, bot.getServerWorld().getTime());
+                llmInvestigatePos = null;
+                llmInvestigateTicks = 0;
+                activityGoal = ActivityGoal.LINGER;
+                goalTimerTicks = 100;
+                return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     public int age() {

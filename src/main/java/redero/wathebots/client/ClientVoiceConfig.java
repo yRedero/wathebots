@@ -23,7 +23,7 @@ public class ClientVoiceConfig {
     // --- Distributed LLM Worker (enabled by default; auto-checked for reachability!) ---
     public boolean enableLlmWorker = true;
     public String llmEndpoint = "http://localhost:11434/v1/chat/completions";
-    public String llmModel = "qwen2.5:1.5b";
+    public String llmModel = "gemma3:4b";
     public String llmApiKey = "";
 
     // --- Local 3D TTS (optional, per-client) ---
@@ -32,7 +32,12 @@ public class ClientVoiceConfig {
     public String ttsBackend = "http";
     public String ttsEndpoint = "http://localhost:8880/v1/audio/speech";
     public String ttsCliCommand = "espeak-ng";
-    public List<String> ttsVoices = List.of("af_heart", "am_michael", "bf_emma", "bm_george");
+    public List<String> ttsVoices = List.of(
+            "af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky",
+            "am_adam", "am_fenrir", "am_michael", "am_puck", "am_eric",
+            "bf_emma", "bf_isabella", "bf_alice",
+            "bm_george", "bm_fable", "bm_lewis"
+    );
     public float ttsVolume = 0.9f;
 
     // --- Local STT (enabled by default; gracefully ignored if port 8178 is offline) ---

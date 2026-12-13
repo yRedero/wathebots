@@ -87,6 +87,10 @@ public class BotRegistry {
         return bots.get(name.toLowerCase(Locale.ROOT));
     }
 
+    public BotController byUuid(UUID id) {
+        return byUuid.get(id);
+    }
+
     // ---------------------------------------------------------------- spawning
 
     /** where to put a newly spawned bot */
