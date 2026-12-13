@@ -332,7 +332,17 @@ public class BotController {
             }
             case VISIT_CAR -> {
                 if (!steering.hasTarget()) {
-                    Optional<Vec3d> target = NavTargets.pickLongTermTarget(bot.getServerWorld(), bot, random);
+                    Optional<Vec3d> target = Optional.empty();
+                    TrainNavGrid grid = NavGridManager.get();
+                    if (grid != null && grid.isComplete()) {
+                        BlockPos reachable = grid.randomReachableFrom(bot.getBlockPos(), 10.0, 48.0, random);
+                        if (reachable != null) {
+                            target = Optional.of(new Vec3d(reachable.getX() + 0.5, reachable.getY(), reachable.getZ() + 0.5));
+                        }
+                    }
+                    if (target.isEmpty()) {
+                        target = NavTargets.pickLongTermTarget(bot.getServerWorld(), bot, random);
+                    }
                     if (target.isEmpty()) {
                         target = NavTargets.pickInGameTarget(bot.getServerWorld(), bot, random);
                     }

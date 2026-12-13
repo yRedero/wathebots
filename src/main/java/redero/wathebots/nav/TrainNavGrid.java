@@ -71,6 +71,9 @@ public final class TrainNavGrid {
     private final byte[] cells;
     private final boolean[] sampledCols; // sx*sz, raster over (x, z)
     private final Map<Integer, String> doorKeys = new ConcurrentHashMap<>();
+    /** Connected component id per cell (0 = unassigned/blocked, >0 = reachable island). */
+    private volatile int[] components;
+    private volatile int componentCount;
 
     private int cursor;
     private int sampledCount;
@@ -146,7 +149,106 @@ public final class TrainNavGrid {
         }
         cursor = 0; // full sweep done (or nothing left to sample) — rescan for late-loading chunks
         buildNanos += System.nanoTime() - t0;
-        return isComplete();
+        boolean done = isComplete();
+        if (done && components == null) {
+            computeComponents();
+        }
+        return done;
+    }
+
+    /**
+     * Flood-fill walkable/door cells into connected components using the same step rules
+     * as {@link AsyncPathfinder} (26-neighbor, {@code dy!=0} only via {@link #F_STEP}).
+     * Runs once after the grid completes (< 1 ms for ~2k walkable cells).
+     */
+    private void computeComponents() {
+        int[] comp = new int[cells.length];
+        int nextId = 0;
+        int[] queue = new int[Math.max(16, walkableCount + doorCount)];
+        for (int idx = 0; idx < cells.length; idx++) {
+            if (comp[idx] != 0) continue;
+            if ((cells[idx] & (F_WALKABLE | F_DOOR)) == 0) continue;
+            nextId++;
+            int head = 0, tail = 0;
+            comp[idx] = nextId;
+            queue[tail++] = idx;
+            while (head < tail) {
+                int cur = queue[head++];
+                BlockPos p = posOf(cur);
+                byte srcFlags = cells[cur];
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue;
+                            int nx = p.getX() + dx, ny = p.getY() + dy, nz = p.getZ() + dz;
+                            if (!contains(nx, ny, nz)) continue;
+                            int nIdx = index(nx, ny, nz);
+                            if (comp[nIdx] != 0) continue;
+                            byte dstFlags = cells[nIdx];
+                            if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+                            if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
+                            if (dx != 0 && dz != 0) {
+                                if (flagsAt(p.getX() + dx, p.getY(), p.getZ()) == 0
+                                        || flagsAt(p.getX(), p.getY(), p.getZ() + dz) == 0) continue;
+                                if (dy != 0 && (flagsAt(nx, p.getY(), nz) == 0
+                                        || flagsAt(p.getX(), ny, p.getZ() + dz) == 0)) continue;
+                            }
+                            comp[nIdx] = nextId;
+                            if (tail < queue.length) queue[tail++] = nIdx;
+                        }
+                    }
+                }
+            }
+        }
+        this.componentCount = nextId;
+        this.components = comp;
+    }
+
+    /** Connected component id at {@code pos}, or 0 if not computed/walkable. */
+    public int componentAt(BlockPos pos) {
+        int[] comp = this.components;
+        if (comp == null) return 0;
+        if (!contains(pos.getX(), pos.getY(), pos.getZ())) return 0;
+        return comp[index(pos.getX(), pos.getY(), pos.getZ())];
+    }
+
+    public int componentCount() {
+        return componentCount;
+    }
+
+    /**
+     * Pick a guaranteed-reachable walkable cell in the same connected component as
+     * {@code from}, preferring cells at least {@code minDist} blocks away (and up to
+     * {@code maxDist}). Returns {@code null} if components aren't ready yet.
+     */
+    public BlockPos randomReachableFrom(BlockPos from, double minDist, double maxDist, java.util.Random random) {
+        int[] comp = this.components;
+        if (comp == null) return null;
+        BlockPos start = nearestWalkable(from, 3);
+        if (start == null) return null;
+        int myComp = comp[index(start.getX(), start.getY(), start.getZ())];
+        if (myComp == 0) return null;
+
+        double minSq = minDist * minDist;
+        double maxSq = maxDist * maxDist;
+        BlockPos best = null;
+        int seenInRange = 0;
+        BlockPos anyBest = null;
+        int seenAny = 0;
+        for (int idx = 0; idx < cells.length; idx++) {
+            if (comp[idx] != myComp) continue;
+            if ((cells[idx] & F_WALKABLE) == 0) continue; // prefer floor cells, not stopping inside doorways
+            BlockPos p = posOf(idx);
+            double dSq = p.getSquaredDistance(start);
+            if (dSq >= minSq && dSq <= maxSq) {
+                seenInRange++;
+                if (random.nextInt(seenInRange) == 0) best = p;
+            } else if (dSq >= 9.0) {
+                seenAny++;
+                if (random.nextInt(seenAny) == 0) anyBest = p;
+            }
+        }
+        return best != null ? best : anyBest;
     }
 
     private void sampleColumn(ServerWorld world, int x, int z) {

@@ -5,10 +5,16 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.registry.Registries;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.command.ServerCommandSource;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.shape.VoxelShape;
+import dev.doctor4t.wathe.block_entity.DoorBlockEntity;
 import redero.wathebots.bot.BotController;
 import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
@@ -55,6 +61,11 @@ public final class BotsCommand {
                 .then(literal("nav")
                         .executes(BotsCommand::navStats)
                         .then(literal("rebuild").executes(BotsCommand::navRebuild))
+                        .then(literal("probe")
+                                .then(CommandManager.argument("x", IntegerArgumentType.integer())
+                                        .then(CommandManager.argument("z0", IntegerArgumentType.integer())
+                                                .then(CommandManager.argument("z1", IntegerArgumentType.integer())
+                                                        .executes(BotsCommand::navProbe)))))
                         .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
                                 .executes(BotsCommand::navDump)))
                 .then(literal("reload").executes(BotsCommand::reload));
@@ -186,6 +197,55 @@ public final class BotsCommand {
     private static int navRebuild(CommandContext<ServerCommandSource> context) {
         NavGridManager.invalidate();
         context.getSource().sendFeedback(() -> Text.literal("Nav grid invalidated — rebuilding from playArea on the next tick."), false);
+        return 1;
+    }
+
+    private static int navProbe(CommandContext<ServerCommandSource> context) {
+        int x = IntegerArgumentType.getInteger(context, "x");
+        int z0 = IntegerArgumentType.getInteger(context, "z0");
+        int z1 = IntegerArgumentType.getInteger(context, "z1");
+        if (z1 < z0) {
+            int tmp = z0;
+            z0 = z1;
+            z1 = tmp;
+        }
+        ServerWorld world = context.getSource().getWorld();
+        TrainNavGrid grid = NavGridManager.get();
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "Probe x=%d z=%d..%d y=121..130\n", x, z0, z1));
+        for (int z = z0; z <= z1; z++) {
+            sb.append(String.format(Locale.ROOT, "-- z=%d --\n", z));
+            for (int y = 121; y <= 130; y++) {
+                BlockPos pos = new BlockPos(x, y, z);
+                BlockState st = world.getBlockState(pos);
+                String id = Registries.BLOCK.getId(st.getBlock()).toString();
+                String flags = "";
+                if (grid != null) {
+                    byte f = grid.flagsAt(x, y, z);
+                    if (f != 0) {
+                        flags = " [" + ((f & TrainNavGrid.F_WALKABLE) != 0 ? "W" : "")
+                                + ((f & TrainNavGrid.F_DOOR) != 0 ? "D" : "")
+                                + ((f & TrainNavGrid.F_CORRIDOR) != 0 ? "C" : "")
+                                + ((f & TrainNavGrid.F_FURNITURE) != 0 ? "F" : "")
+                                + ((f & TrainNavGrid.F_STEP) != 0 ? "S" : "")
+                                + " c=" + grid.componentAt(pos) + "]";
+                    }
+                }
+                if (id.equals("minecraft:air") && flags.isEmpty()) continue;
+                VoxelShape shape = st.getCollisionShape(world, pos);
+                String col = shape.isEmpty()
+                        ? "empty"
+                        : String.format(Locale.ROOT, "%.2f..%.2f",
+                        shape.getBoundingBox().minY, shape.getBoundingBox().maxY);
+                String extra = "";
+                BlockEntity be = world.getBlockEntity(pos);
+                if (be instanceof DoorBlockEntity dbe) {
+                    extra = " key='" + dbe.getKeyName() + "' open=" + dbe.isOpen();
+                }
+                sb.append(String.format(Locale.ROOT, "  y=%d %s col=%s%s%s\n", y, id, col, extra, flags));
+            }
+        }
+        context.getSource().sendFeedback(() -> Text.literal(sb.toString()), false);
         return 1;
     }
 
