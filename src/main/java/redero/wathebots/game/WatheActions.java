@@ -1,0 +1,177 @@
+package redero.wathebots.game;
+
+import dev.doctor4t.wathe.cca.GameWorldComponent;
+import dev.doctor4t.wathe.cca.PlayerShopComponent;
+import dev.doctor4t.wathe.game.GameConstants;
+import dev.doctor4t.wathe.index.WatheItems;
+import dev.doctor4t.wathe.index.tag.WatheItemTags;
+import dev.doctor4t.wathe.network.GunShootPayload;
+import dev.doctor4t.wathe.network.KnifeStabPayload;
+import dev.doctor4t.wathe.util.ShopEntry;
+import net.fabricmc.fabric.api.networking.v1.PacketSender;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.network.PacketCallbacks;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.network.packet.Packet;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.text.Text;
+
+import java.util.function.Predicate;
+
+import static redero.wathebots.WatheBots.LOGGER;
+
+/**
+ * Triggers real WATHE gameplay actions for fake players by invoking WATHE's
+ * official payload receivers with a lightweight {@link ServerPlayNetworking.Context}
+ * (Carpet fake players have no inbound socket).
+ */
+public final class WatheActions {
+    private static final double STAB_RANGE = 3.0;
+    private static final double GUN_RANGE = 60.0;
+
+    private WatheActions() {}
+
+    /** Select the first hotbar slot matching {@code predicate}, or -1 if absent. */
+    public static int selectHotbarSlot(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
+        PlayerInventory inv = bot.getInventory();
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack stack = inv.getStack(slot);
+            if (!stack.isEmpty() && predicate.test(stack)) {
+                inv.selectedSlot = slot;
+                return slot;
+            }
+        }
+        return -1;
+    }
+
+    public static boolean hasItem(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
+        PlayerInventory inv = bot.getInventory();
+        for (int slot = 0; slot < inv.size(); slot++) {
+            ItemStack stack = inv.getStack(slot);
+            if (!stack.isEmpty() && predicate.test(stack)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Stab a target through WATHE's official {@link KnifeStabPayload.Receiver}.
+     * Enforces held knife and cooldown here because the receiver itself only checks range.
+     */
+    public static boolean tryStab(ServerPlayerEntity killer, ServerPlayerEntity target) {
+        if (!killer.isAlive() || killer.isSpectator() || !target.isAlive() || target.isSpectator()) {
+            return false;
+        }
+        // Only killers may stab (never civilians)
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) {
+            return false;
+        }
+        if (killer.distanceTo(target) > STAB_RANGE) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
+        if (selectHotbarSlot(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
+
+        new KnifeStabPayload.Receiver().receive(
+                new KnifeStabPayload(target.getId()),
+                new BotContext(killer));
+        LOGGER.info("[wathebots] {} stabbed {}", killer.getName().getString(), target.getName().getString());
+        return true;
+    }
+
+    /**
+     * Shoot a target through WATHE's official {@link GunShootPayload.Receiver}.
+     */
+    public static boolean tryShoot(ServerPlayerEntity shooter, ServerPlayerEntity target) {
+        if (!shooter.isAlive() || shooter.isSpectator() || !target.isAlive() || target.isSpectator()) {
+            return false;
+        }
+        if (shooter.distanceTo(target) >= GUN_RANGE) return false;
+        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+        ItemStack gun = shooter.getMainHandStack();
+        if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
+
+        new GunShootPayload.Receiver().receive(
+                new GunShootPayload(target.getId()),
+                new BotContext(shooter));
+        LOGGER.info("[wathebots] {} shot at {}", shooter.getName().getString(), target.getName().getString());
+        return true;
+    }
+
+    /**
+     * Intentionally fire a missed shot (sound, muzzle flash, cooldown, no hit)
+     * using target id {@code -1}.
+     */
+    public static boolean tryShootMiss(ServerPlayerEntity shooter, String intendedName) {
+        if (!shooter.isAlive() || shooter.isSpectator()) return false;
+        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+        ItemStack gun = shooter.getMainHandStack();
+        if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
+
+        new GunShootPayload.Receiver().receive(
+                new GunShootPayload(-1),
+                new BotContext(shooter));
+        LOGGER.info("[wathebots] {} missed a shot at {}", shooter.getName().getString(), intendedName);
+        return true;
+    }
+
+    public static int shopIndexOf(Item item) {
+        for (int i = 0; i < GameConstants.SHOP_ENTRIES.size(); i++) {
+            ShopEntry entry = GameConstants.SHOP_ENTRIES.get(i);
+            if (entry.stack().isOf(item)) return i;
+        }
+        return -1;
+    }
+
+    public static boolean tryBuy(ServerPlayerEntity bot, Item item) {
+        int idx = shopIndexOf(item);
+        if (idx < 0) return false;
+        PlayerShopComponent shop = PlayerShopComponent.KEY.get(bot);
+        ShopEntry entry = GameConstants.SHOP_ENTRIES.get(idx);
+        if (shop.balance < entry.price()) return false;
+        if (bot.getItemCooldownManager().isCoolingDown(item)) return false;
+        int before = shop.balance;
+        shop.tryBuy(idx);
+        return shop.balance < before;
+    }
+
+    /** Minimal {@link ServerPlayNetworking.Context} backed by a fake player. */
+    private static final class BotContext implements ServerPlayNetworking.Context {
+        private static final PacketSender NO_OP_SENDER = new PacketSender() {
+            @Override
+            public Packet<?> createPacket(CustomPayload payload) {
+                return null;
+            }
+
+            @Override
+            public void sendPacket(Packet<?> packet, PacketCallbacks callbacks) {}
+
+            @Override
+            public void disconnect(Text reason) {}
+        };
+
+        private final ServerPlayerEntity player;
+        private final MinecraftServer server;
+
+        BotContext(ServerPlayerEntity player) {
+            this.player = player;
+            this.server = player.getServer();
+        }
+
+        @Override
+        public MinecraftServer server() {
+            return server;
+        }
+
+        @Override
+        public ServerPlayerEntity player() {
+            return player;
+        }
+
+        @Override
+        public PacketSender responseSender() {
+            return NO_OP_SENDER;
+        }
+    }
+}

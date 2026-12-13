@@ -1,0 +1,13 @@
+# Gradle
+.gradle/
+build/
+
+# Run directories (dev clients / test servers)
+run/
+run-*/
+
+# Research clones (re-clonable, large)
+reference/
+
+# Mixin out
+run/.mixin.out/

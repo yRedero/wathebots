@@ -1,0 +1,167 @@
+package redero.wathebots.role;
+
+import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
+import dev.doctor4t.wathe.entity.PlayerBodyEntity;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import redero.wathebots.bot.BotController;
+import redero.wathebots.bot.BotPersonality;
+import redero.wathebots.bot.BotReportBus;
+import redero.wathebots.bot.movement.NavTargets;
+
+import java.util.Optional;
+
+/**
+ * Innocent passenger behavior driven by {@link BotPersonality}:
+ * <ul>
+ *   <li>Reports visible knife holders via {@link BotReportBus} and flees (scaled by {@code caution}/quirk).</li>
+ *   <li>Investigates unseen {@link PlayerBodyEntity} corpses and may suspect/report a player lingering nearby.</li>
+ *   <li>Occasionally huddles near another passenger or pauses calmly instead of constantly pacing.</li>
+ * </ul>
+ */
+public class InnocentBehavior implements RoleBehavior {
+    private static final double BODY_APPROACH_SQ = 2.6 * 2.6;
+
+    private int bodyLookTicks;
+    private PlayerBodyEntity inspectingBody;
+    private int socialPauseTicks;
+
+    @Override
+    public void onStart(BotController ctx) {
+        bodyLookTicks = 0;
+        inspectingBody = null;
+        socialPauseTicks = 0;
+    }
+
+    @Override
+    public void tick(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        BotPersonality p = ctx.personality;
+
+        double fleeDist = 10.0 + p.caution * 7.0;
+        if (p.quirk == BotPersonality.Quirk.RUNNER) fleeDist += 6.0;
+        if (p.quirk == BotPersonality.Quirk.CALM) fleeDist -= 4.0;
+
+        // 1. Flee from a visible knife holder & shout a witness report
+        Optional<ServerPlayerEntity> threat = ctx.memory.nearestVisibleKnifeHolder(bot);
+        if (threat.isPresent() && threat.get().distanceTo(bot) < fleeDist) {
+            ServerPlayerEntity killer = threat.get();
+            inspectingBody = null;
+            bodyLookTicks = 0;
+            socialPauseTicks = 0;
+
+            BotReportBus.reportSighting(
+                    ctx,
+                    killer.getUuid(),
+                    killer.getName().getString(),
+                    "I saw " + killer.getName().getString() + " with a knife!",
+                    0.85f,
+                    false);
+
+            Vec3d away = fleeTarget(bot.getServerWorld(), bot, killer.getPos());
+            ctx.steering.setTarget(away, true);
+            ctx.steering.tick();
+            return;
+        }
+
+        // 2. React to an unseen body
+        if (inspectingBody != null) {
+            if (inspectingBody.isRemoved()) {
+                inspectingBody = null;
+                bodyLookTicks = 0;
+            } else if (bodyLookTicks > 0) {
+                ctx.steering.stop();
+                ctx.steering.lookAtIdle(bot.getYaw(), 35.0f);
+                bodyLookTicks--;
+                if (bodyLookTicks == 0) {
+                    // Notice anyone lingering near the body (potential false accusation!)
+                    Optional<ServerPlayerEntity> nearby = ctx.memory.nearestPlayerTo(
+                            bot, inspectingBody.getPos(), 7.5);
+                    if (nearby.isPresent()) {
+                        ServerPlayerEntity suspect = nearby.get();
+                        float conf = p.quirk == BotPersonality.Quirk.PARANOID ? 0.65f : 0.42f;
+                        ctx.memory.reportSuspicion(
+                                suspect.getUuid(), "near_body", conf,
+                                bot.getServerWorld().getTime() + 20L * 30L);
+                        if (ctx.random.nextFloat() < 0.7f) {
+                            BotReportBus.reportSighting(
+                                    ctx,
+                                    suspect.getUuid(),
+                                    suspect.getName().getString(),
+                                    "Found a body and " + suspect.getName().getString() + " was right there!",
+                                    conf,
+                                    false);
+                        }
+                    }
+                    ctx.memory.markBodyInvestigated(inspectingBody.getUuid());
+                    inspectingBody = null;
+                }
+                return;
+            } else if (bot.squaredDistanceTo(inspectingBody) <= BODY_APPROACH_SQ) {
+                bodyLookTicks = 25 + ctx.random.nextInt(35);
+                ctx.steering.stop();
+                return;
+            } else {
+                ctx.steering.setTarget(inspectingBody.getPos(), p.quirk == BotPersonality.Quirk.NOSY);
+                ctx.steering.tick();
+                return;
+            }
+        }
+
+        float inspectChance = 0.4f + p.curiosity * 0.5f + (p.quirk == BotPersonality.Quirk.NOSY ? 0.25f : 0.0f);
+        PlayerBodyEntity unseen = ctx.memory.nearestUnseenBody();
+        if (unseen != null && ctx.random.nextFloat() < inspectChance) {
+            inspectingBody = unseen;
+            ctx.steering.setTarget(unseen.getPos(), false);
+            ctx.steering.tick();
+            return;
+        }
+
+        // 3. Occasional human pause / huddle near another passenger
+        if (socialPauseTicks > 0) {
+            socialPauseTicks--;
+            ctx.steering.stop();
+            return;
+        }
+        if (!ctx.steering.hasTarget() && ctx.random.nextFloat() < (0.015f + p.socialness * 0.02f)) {
+            Optional<ServerPlayerEntity> buddy = ctx.memory.nearestPlayerTo(bot, bot.getPos(), 10.0);
+            if (buddy.isPresent()) {
+                if (buddy.get().distanceTo(bot) <= 3.5) {
+                    socialPauseTicks = 40 + ctx.random.nextInt(60);
+                    ctx.steering.face(buddy.get().getEyePos());
+                    return;
+                } else {
+                    ctx.steering.setTarget(buddy.get().getPos(), false);
+                    ctx.steering.tick();
+                    return;
+                }
+            }
+        }
+
+        // 4. Default: wander the train
+        ctx.tickWander(ctx.random.nextFloat() < (0.15f + p.aggression * 0.15f));
+    }
+
+    static Vec3d fleeTarget(ServerWorld world, ServerPlayerEntity bot, Vec3d threatPos) {
+        Vec3d dir = bot.getPos().subtract(threatPos);
+        if (dir.lengthSquared() < 0.01) {
+            dir = new Vec3d(1, 0, 0);
+        }
+        dir = dir.normalize();
+        Vec3d raw = bot.getPos().add(dir.multiply(12.0));
+        try {
+            Box play = MapVariablesWorldComponent.KEY.get(world).getPlayArea();
+            if (play != null) {
+                double cx = MathHelper.clamp(raw.x, play.minX + 1.5, play.maxX - 1.5);
+                double cz = MathHelper.clamp(raw.z, play.minZ + 1.5, play.maxZ - 1.5);
+                Optional<Vec3d> floor = NavTargets.snapToFloor(world, cx, (int) Math.floor(bot.getY()), cz);
+                if (floor.isPresent()) return floor.get();
+                return new Vec3d(cx, bot.getY(), cz);
+            }
+        } catch (Exception ignored) {}
+        return raw;
+    }
+}

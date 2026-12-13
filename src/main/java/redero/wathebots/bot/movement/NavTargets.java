@@ -1,0 +1,199 @@
+package redero.wathebots.bot.movement;
+
+import dev.doctor4t.wathe.block.DoorPartBlock;
+import dev.doctor4t.wathe.block.MountableBlock;
+import dev.doctor4t.wathe.block.entity.SeatEntity;
+import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
+import dev.doctor4t.wathe.index.WatheEntities;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.DoorBlock;
+import net.minecraft.entity.Entity;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+
+import java.util.Optional;
+import java.util.Random;
+
+/**
+ * Waypoint selection, seat discovery/mounting, and local door probing.
+ */
+public final class NavTargets {
+    private static final int FIND_ATTEMPTS = 14;
+
+    private NavTargets() {}
+
+    /**
+     * Pick a medium/long-range wander target inside WATHE's {@code playArea}, biased
+     * strongly along the train's long axis so bots actually travel between cars
+     * instead of pacing in tiny circles.
+     */
+    public static Optional<Vec3d> pickInGameTarget(ServerWorld world, ServerPlayerEntity bot, Random random) {
+        return pickAlongAxis(world, bot, random, 12.0, 38.0, 4.0);
+    }
+
+    /** Pick a long-term destination in a different car further along the train. */
+    public static Optional<Vec3d> pickLongTermTarget(ServerWorld world, ServerPlayerEntity bot, Random random) {
+        return pickAlongAxis(world, bot, random, 18.0, 48.0, 4.5);
+    }
+
+    private static Optional<Vec3d> pickAlongAxis(
+            ServerWorld world, ServerPlayerEntity bot, Random random,
+            double minDist, double maxDist, double minorSpread) {
+        Box playArea;
+        try {
+            playArea = MapVariablesWorldComponent.KEY.get(world).getPlayArea();
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+        if (playArea == null) return Optional.empty();
+
+        double sizeX = playArea.maxX - playArea.minX;
+        double sizeZ = playArea.maxZ - playArea.minZ;
+        if (sizeX < 2.0 || sizeZ < 2.0) return Optional.empty();
+
+        boolean alongX = sizeX >= sizeZ;
+        int baseY = (int) Math.floor(bot.getY());
+
+        for (int attempt = 0; attempt < FIND_ATTEMPTS; attempt++) {
+            double sign = random.nextBoolean() ? 1.0 : -1.0;
+            double major = sign * (minDist + random.nextDouble() * (maxDist - minDist));
+            double minor = (random.nextDouble() - 0.5) * 2.0 * minorSpread;
+
+            double tx = alongX ? bot.getX() + major : bot.getX() + minor;
+            double tz = alongX ? bot.getZ() + minor : bot.getZ() + major;
+
+            // Bounce back inside playArea if near an end of the train
+            if (alongX) {
+                if (tx < playArea.minX + 2.0 || tx > playArea.maxX - 2.0) {
+                    tx = bot.getX() - major;
+                }
+            } else {
+                if (tz < playArea.minZ + 2.0 || tz > playArea.maxZ - 2.0) {
+                    tz = bot.getZ() - major;
+                }
+            }
+
+            tx = MathHelper.clamp(tx, playArea.minX + 1.5, playArea.maxX - 1.5);
+            tz = MathHelper.clamp(tz, playArea.minZ + 1.5, playArea.maxZ - 1.5);
+
+            Optional<Vec3d> floor = snapToFloor(world, tx, baseY, tz);
+            if (floor.isPresent()) {
+                return floor;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Find a collision-free standing column near (x, baseY, z), preferring the bot's
+     * current Y level and full-height floor blocks (avoiding bar tables/stools/couches).
+     */
+    public static Optional<Vec3d> snapToFloor(ServerWorld world, double x, int baseY, double z) {
+        int bx = (int) Math.floor(x);
+        int bz = (int) Math.floor(z);
+        int[] yOffsets = {0, -1, 1, -2, 2};
+        for (int dy : yOffsets) {
+            BlockPos feet = new BlockPos(bx, baseY + dy, bz);
+            if (!world.isChunkLoaded(feet)) continue;
+            BlockPos below = feet.down();
+            if (world.getBlockState(feet).getCollisionShape(world, feet).isEmpty()
+                    && world.getBlockState(feet.up()).getCollisionShape(world, feet.up()).isEmpty()
+                    && world.getBlockState(below).isSideSolidFullSquare(world, below, Direction.UP)) {
+                return Optional.of(new Vec3d(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Find an unoccupied {@link MountableBlock} (couch, bar stool, chair) near the bot.
+     */
+    public static Optional<BlockPos> findNearbySeat(ServerWorld world, ServerPlayerEntity bot, int radius, Random random) {
+        BlockPos origin = bot.getBlockPos();
+        BlockPos best = null;
+        int seen = 0;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos pos = origin.add(dx, dy, dz);
+                    if (!world.isChunkLoaded(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    if (!(state.getBlock() instanceof MountableBlock)) continue;
+                    if (!world.getBlockState(pos.up()).getCollisionShape(world, pos.up()).isEmpty()) continue;
+                    boolean occupied = !world.getEntitiesByClass(
+                            SeatEntity.class, Box.of(pos.toCenterPos(), 1.0, 1.0, 1.0), Entity::isAlive).isEmpty();
+                    if (occupied) continue;
+                    // Reservoir sampling so bots pick different seats instead of all rushing one
+                    seen++;
+                    if (random.nextInt(seen) == 0) {
+                        best = pos;
+                    }
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /** Seat a bot on a {@link MountableBlock} using WATHE's own {@link SeatEntity}, with strict LOS & reach checks. */
+    public static boolean sitOn(ServerPlayerEntity bot, BlockPos seatPos) {
+        ServerWorld world = bot.getServerWorld();
+        BlockState state = world.getBlockState(seatPos);
+        if (!(state.getBlock() instanceof MountableBlock mountable)) return false;
+        Vec3d center = seatPos.toCenterPos();
+        if (bot.getPos().subtract(center).length() > 1.65) return false;
+        if (!hasClearBlockSight(world, bot, seatPos)) return false;
+        boolean occupied = !world.getEntitiesByClass(
+                SeatEntity.class, Box.of(center, 1.0, 1.0, 1.0), Entity::isAlive).isEmpty();
+        if (occupied) return false;
+
+        SeatEntity seat = WatheEntities.SEAT.create(world);
+        if (seat == null) return false;
+        Vec3d sitPos = Vec3d.of(seatPos).add(mountable.getSitPos(world, state, seatPos));
+        seat.refreshPositionAndAngles(sitPos.x, sitPos.y, sitPos.z, 0.0f, 0.0f);
+        seat.setSeatPos(seatPos);
+        world.spawnEntity(seat);
+        return bot.startRiding(seat);
+    }
+
+    /** True only if a ray from the bot's eyes hits {@code targetPos} directly (no wall/block in between). */
+    public static boolean hasClearBlockSight(ServerWorld world, ServerPlayerEntity bot, BlockPos targetPos) {
+        Vec3d start = bot.getEyePos();
+        Vec3d end = targetPos.toCenterPos();
+        BlockHitResult hit = world.raycast(new RaycastContext(
+                start, end, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, bot));
+        return hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(targetPos);
+    }
+
+    /**
+     * Look up to 2 blocks straight ahead of the bot for a closed WATHE door
+     * ({@link DoorPartBlock}) or vanilla {@link DoorBlock} with unobstructed LOS.
+     */
+    public static Optional<BlockPos> findClosedDoorAhead(ServerPlayerEntity bot) {
+        ServerWorld world = bot.getServerWorld();
+        Vec3d forward = Vec3d.fromPolar(0.0f, bot.getYaw()).normalize();
+        Vec3d origin = bot.getPos();
+
+        for (double dist = 0.8; dist <= 2.0; dist += 0.6) {
+            double sx = origin.x + forward.x * dist;
+            double sz = origin.z + forward.z * dist;
+            for (int dy = 0; dy <= 1; dy++) {
+                BlockPos pos = BlockPos.ofFloored(sx, origin.y + dy, sz);
+                BlockState state = world.getBlockState(pos);
+                boolean isClosed = (state.getBlock() instanceof DoorPartBlock && !state.get(DoorPartBlock.OPEN))
+                        || (state.getBlock() instanceof DoorBlock && !state.get(DoorBlock.OPEN));
+                if (isClosed && hasClearBlockSight(world, bot, pos)) {
+                    return Optional.of(pos);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+}

@@ -1,0 +1,180 @@
+package redero.wathebots.bot;
+
+import dev.doctor4t.wathe.entity.PlayerBodyEntity;
+import dev.doctor4t.wathe.index.WatheItems;
+import dev.doctor4t.wathe.index.tag.WatheItemTags;
+import net.minecraft.item.ItemStack;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.*;
+
+/**
+ * Per-bot perception & short-term memory. Updated periodically via LOS raychecks
+ * so bots only react to players, weapons, and bodies they can legitimately see.
+ */
+public class BotMemory {
+    private static final double SIGHT_RANGE = 22.0;
+    private static final double BODY_RANGE = 16.0;
+    private static final long SUSPECT_TTL_TICKS = 20L * 45L;
+
+    public record Sighting(UUID playerId, String name, Vec3d pos, long tick,
+                           boolean holdingKnife, boolean holdingGun) {}
+
+    private record Suspicion(float confidence, String reason, long untilTick) {}
+
+    private final Map<UUID, Sighting> sightings = new HashMap<>();
+    private final Map<UUID, Suspicion> seenKillers = new HashMap<>();
+    /** Reporter credibility in [0.1, 1.0]: drops if caught lying or holding a knife. */
+    private final Map<UUID, Float> credibility = new HashMap<>();
+    /** Tracks how many recent clean (no-knife) sightings we have of each player. */
+    private final Map<UUID, Integer> cleanSightings = new HashMap<>();
+    private final Set<UUID> investigatedBodies = new HashSet<>();
+    private PlayerBodyEntity nearestUnseenBody;
+
+    public void reset() {
+        sightings.clear();
+        seenKillers.clear();
+        credibility.clear();
+        cleanSightings.clear();
+        investigatedBodies.clear();
+        nearestUnseenBody = null;
+    }
+
+    public void markBodyInvestigated(UUID bodyId) {
+        investigatedBodies.add(bodyId);
+        if (nearestUnseenBody != null && nearestUnseenBody.getUuid().equals(bodyId)) {
+            nearestUnseenBody = null;
+        }
+    }
+
+    public PlayerBodyEntity nearestUnseenBody() {
+        if (nearestUnseenBody != null && nearestUnseenBody.isRemoved()) {
+            nearestUnseenBody = null;
+        }
+        return nearestUnseenBody;
+    }
+
+    public boolean isSuspectedKiller(UUID playerId, long now) {
+        Suspicion s = seenKillers.get(playerId);
+        return s != null && now <= s.untilTick;
+    }
+
+    public float suspicionConfidence(UUID playerId, long now) {
+        Suspicion s = seenKillers.get(playerId);
+        if (s == null || now > s.untilTick) return 0.0f;
+        return s.confidence;
+    }
+
+    public void reportSuspicion(UUID playerId, String reason, float confidence, long untilTick) {
+        Suspicion existing = seenKillers.get(playerId);
+        if (existing == null || confidence > existing.confidence || untilTick > existing.untilTick) {
+            seenKillers.put(playerId, new Suspicion(
+                    Math.max(confidence, existing == null ? 0.0f : existing.confidence),
+                    reason,
+                    Math.max(untilTick, existing == null ? 0L : existing.untilTick)));
+        }
+    }
+
+    public Optional<ServerPlayerEntity> nearestPlayerTo(ServerPlayerEntity observer, Vec3d pos, double radius) {
+        ServerPlayerEntity best = null;
+        double bestDistSq = radius * radius;
+        for (ServerPlayerEntity other : observer.getServerWorld().getPlayers()) {
+            if (other == observer || !other.isAlive() || other.isSpectator()) continue;
+            double dSq = other.squaredDistanceTo(pos);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = other;
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    public float getCredibility(UUID playerId) {
+        return credibility.getOrDefault(playerId, 1.0f);
+    }
+
+    public void penalizeCredibility(UUID playerId, float amount) {
+        float next = Math.max(0.1f, getCredibility(playerId) - amount);
+        credibility.put(playerId, next);
+    }
+
+    public int getCleanSightings(UUID playerId) {
+        return cleanSightings.getOrDefault(playerId, 0);
+    }
+
+    public String summary(long now) {
+        return String.format(Locale.ROOT, "sightings=%d suspects=%d lowCred=%d",
+                sightings.size(),
+                seenKillers.values().stream().filter(s -> s.untilTick >= now).count(),
+                credibility.values().stream().filter(c -> c < 0.8f).count());
+    }
+
+    public Optional<Sighting> latestSighting(UUID playerId) {
+        return Optional.ofNullable(sightings.get(playerId));
+    }
+
+    /** Return the nearest currently-visible player holding a knife. */
+    public Optional<ServerPlayerEntity> nearestVisibleKnifeHolder(ServerPlayerEntity observer) {
+        ServerPlayerEntity best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (ServerPlayerEntity other : observer.getServerWorld().getPlayers()) {
+            if (other == observer || !other.isAlive() || other.isSpectator()) continue;
+            if (!other.getMainHandStack().isOf(WatheItems.KNIFE)) continue;
+            double dSq = other.squaredDistanceTo(observer);
+            if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq && observer.canSee(other)) {
+                bestDistSq = dSq;
+                best = other;
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /** Scan line-of-sight for nearby players and bodies. */
+    public void scan(ServerPlayerEntity observer, long now) {
+        ServerWorld world = observer.getServerWorld();
+
+        // Players
+        double sightSq = SIGHT_RANGE * SIGHT_RANGE;
+        for (ServerPlayerEntity other : world.getPlayers()) {
+            if (other == observer || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(observer) > sightSq) continue;
+            if (!observer.canSee(other)) continue;
+
+            ItemStack main = other.getMainHandStack();
+            boolean knife = main.isOf(WatheItems.KNIFE);
+            boolean gun = main.isIn(WatheItemTags.GUNS);
+
+            sightings.put(other.getUuid(), new Sighting(
+                    other.getUuid(), other.getName().getString(), other.getPos(), now, knife, gun));
+            if (knife) {
+                reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
+                penalizeCredibility(other.getUuid(), 0.7f);
+                cleanSightings.remove(other.getUuid());
+            } else {
+                cleanSightings.merge(other.getUuid(), 1, Integer::sum);
+            }
+        }
+
+        // Expire old suspicions
+        seenKillers.entrySet().removeIf(e -> e.getValue().untilTick < now);
+
+        // Bodies
+        Box box = observer.getBoundingBox().expand(BODY_RANGE);
+        List<PlayerBodyEntity> bodies = world.getEntitiesByClass(
+                PlayerBodyEntity.class, box,
+                b -> !b.isRemoved() && !investigatedBodies.contains(b.getUuid()));
+        PlayerBodyEntity closest = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (PlayerBodyEntity body : bodies) {
+            double dSq = body.squaredDistanceTo(observer);
+            if (dSq < bestDistSq && observer.canSee(body)) {
+                bestDistSq = dSq;
+                closest = body;
+            }
+        }
+        nearestUnseenBody = closest;
+    }
+}

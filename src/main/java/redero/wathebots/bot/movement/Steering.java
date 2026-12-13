@@ -1,0 +1,410 @@
+package redero.wathebots.bot.movement;
+
+import carpet.fakes.ServerPlayerInterface;
+import carpet.helpers.EntityPlayerActionPack;
+import carpet.helpers.EntityPlayerActionPack.Action;
+import carpet.helpers.EntityPlayerActionPack.ActionType;
+import dev.doctor4t.wathe.block.SmallDoorBlock;
+import dev.doctor4t.wathe.block_entity.SmallDoorBlockEntity;
+import dev.doctor4t.wathe.index.WatheItems;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.enums.DoubleBlockHalf;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LoreComponent;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import redero.wathebots.config.BotConfig;
+import redero.wathebots.game.WatheActions;
+
+import java.util.Optional;
+
+/**
+ * Per-tick movement driver backed by Carpet's {@link EntityPlayerActionPack}.
+ * <ul>
+ *   <li><b>Smooth head interpolation</b> (capped deg/tick, no jarring 1-tick snaps).</li>
+ *   <li><b>Local separation</b> so bots flow around each other instead of colliding.</li>
+ *   <li><b>Obstacle feelers</b> (left/right whiskers) so bots steer around chairs, tables and walls.</li>
+ *   <li><b>Stuck recovery</b> (strafe slide on strike 1, backoff + re-target on strike 2 — never hops onto counters).</li>
+ *   <li><b>Door interaction</b> supporting both {@code event} and {@code keys} modes.</li>
+ * </ul>
+ */
+public class Steering {
+    private static final double ARRIVAL_DIST_SQ = 1.35 * 1.35;
+    private static final double SPRINT_DIST_SQ = 10.0 * 10.0;
+    private static final int STUCK_WINDOW_TICKS = 22;
+    private static final double STUCK_MIN_MOVE_SQ = 0.30 * 0.30;
+    private static final int BACKOFF_DURATION_TICKS = 14;
+    private static final int DOOR_COOLDOWN_TICKS = 20;
+    private static final double SEPARATION_RADIUS = 1.6;
+    private static final float WALK_TURN_SPEED = 7.5f;
+    private static final float IDLE_TURN_SPEED = 4.0f;
+    private static final float ALERT_TURN_SPEED = 11.0f;
+
+    private final ServerPlayerEntity bot;
+    private final EntityPlayerActionPack actionPack;
+
+    private Vec3d target;
+    private boolean allowSprint = true;
+
+    private float desiredYaw;
+    private float desiredPitch;
+    private boolean hasDesiredLook;
+
+    private Vec3d stuckAnchor;
+    private int stuckWindowTicks;
+    private int stuckStrikes;
+    private int backoffTicks;
+    private int yieldTicks;
+    private float yieldStrafe;
+    private int doorCooldownTicks;
+    private float backoffStrafe;
+    private float feelerBias; // remembers left/right turn choice to avoid jitter
+
+    public Steering(ServerPlayerEntity bot) {
+        this.bot = bot;
+        this.actionPack = ((ServerPlayerInterface) bot).getActionPack();
+        this.desiredYaw = bot.getYaw();
+        this.desiredPitch = bot.getPitch();
+    }
+
+    public boolean hasTarget() {
+        return target != null;
+    }
+
+    public Vec3d target() {
+        return target;
+    }
+
+    public void setTarget(Vec3d target, boolean allowSprint) {
+        if (bot.hasVehicle()) {
+            bot.stopRiding();
+        }
+        this.target = target;
+        this.allowSprint = allowSprint;
+        this.stuckAnchor = bot.getPos();
+        this.stuckWindowTicks = 0;
+        this.stuckStrikes = 0;
+        this.backoffTicks = 0;
+        this.feelerBias = 0.0f;
+    }
+
+    public void stop() {
+        this.target = null;
+        this.stuckAnchor = null;
+        this.stuckWindowTicks = 0;
+        this.stuckStrikes = 0;
+        this.backoffTicks = 0;
+        this.yieldTicks = 0;
+        this.feelerBias = 0.0f;
+        this.actionPack.setSprinting(false);
+        this.actionPack.stopMovement();
+    }
+
+    /** Set a smooth idle look angle (interpolated gradually each tick). */
+    public void lookAtIdle(float yaw, float pitch) {
+        this.desiredYaw = yaw;
+        this.desiredPitch = MathHelper.clamp(pitch, -55.0f, 55.0f);
+        this.hasDesiredLook = true;
+        applySmoothLook(IDLE_TURN_SPEED);
+    }
+
+    /** Smoothly turn head toward a world point (e.g. a suspect, body, or buddy). */
+    public void face(Vec3d point) {
+        setDesiredLookAt(point);
+        applySmoothLook(ALERT_TURN_SPEED);
+    }
+
+    /** Advance smooth head rotation even when standing still or sitting. */
+    public void tickIdleLook() {
+        if (hasDesiredLook) {
+            applySmoothLook(IDLE_TURN_SPEED);
+        }
+    }
+
+    private void setDesiredLookAt(Vec3d point) {
+        double dx = point.x - bot.getX();
+        double dy = point.y - bot.getEyeY();
+        double dz = point.z - bot.getZ();
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+        this.desiredYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        this.desiredPitch = MathHelper.clamp((float) -Math.toDegrees(Math.atan2(dy, Math.max(0.001, horiz))), -60.0f, 60.0f);
+        this.hasDesiredLook = true;
+    }
+
+    private void applySmoothLook(float maxDegPerTick) {
+        float curYaw = bot.getYaw();
+        float curPitch = bot.getPitch();
+        float dyaw = MathHelper.wrapDegrees(desiredYaw - curYaw);
+        float dpitch = desiredPitch - curPitch;
+
+        float stepYaw = MathHelper.clamp(dyaw * 0.45f, -maxDegPerTick, maxDegPerTick);
+        if (Math.abs(dyaw) < 0.8f) stepYaw = dyaw;
+        float stepPitch = MathHelper.clamp(dpitch * 0.4f, -maxDegPerTick * 0.7f, maxDegPerTick * 0.7f);
+        if (Math.abs(dpitch) < 0.8f) stepPitch = dpitch;
+
+        actionPack.look(curYaw + stepYaw, MathHelper.clamp(curPitch + stepPitch, -75.0f, 75.0f));
+    }
+
+    /**
+     * Advance steering by one server tick.
+     *
+     * @return {@code true} if the bot has reached its target or abandoned it after
+     *         getting stuck.
+     */
+    public boolean tick() {
+        if (doorCooldownTicks > 0) doorCooldownTicks--;
+
+        // Tight-hallway yielding: step aside and press against the wall/doorway while another player passes
+        if (yieldTicks > 0) {
+            yieldTicks--;
+            actionPack.setSprinting(false);
+            actionPack.setForward(0.0f);
+            actionPack.setStrafing(yieldStrafe);
+            tickIdleLook();
+            return false;
+        }
+
+        if (backoffTicks > 0) {
+            backoffTicks--;
+            actionPack.setSprinting(false);
+            actionPack.setForward(-0.7f);
+            actionPack.setStrafing(backoffStrafe);
+            tickIdleLook();
+            if (backoffTicks == 0) {
+                stop();
+                return true;
+            }
+            return false;
+        }
+
+        if (target == null) {
+            tickIdleLook();
+            return true;
+        }
+
+        double dx = target.x - bot.getX();
+        double dz = target.z - bot.getZ();
+        double horizDistSq = dx * dx + dz * dz;
+
+        if (horizDistSq <= ARRIVAL_DIST_SQ) {
+            stop();
+            return true;
+        }
+
+        // Open closed doors right in front of the bot (only once actually facing the door)
+        if (doorCooldownTicks == 0) {
+            Optional<BlockPos> door = NavTargets.findClosedDoorAhead(bot);
+            if (door.isPresent()) {
+                BlockPos d = door.get();
+                if ("keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {
+                    doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                    backoffTicks = BACKOFF_DURATION_TICKS;
+                    backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
+                    actionPack.setSprinting(false);
+                    return false;
+                }
+                setDesiredLookAt(new Vec3d(d.getX() + 0.5, d.getY() + 0.8, d.getZ() + 0.5));
+                applySmoothLook(ALERT_TURN_SPEED);
+                if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
+                    actionPack.start(ActionType.USE, Action.once());
+                    doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                }
+            }
+        }
+
+        // Check for a head-on encounter in a tight hallway: yield by stepping against the wall/doorway
+        if (checkHallwayYield()) {
+            return false;
+        }
+
+        // Compute desired direction vector + local separation from nearby players
+        Vec3d moveDir = new Vec3d(dx, 0.0, dz).normalize();
+        Vec3d sep = computeSeparation();
+        if (sep.lengthSquared() > 0.001) {
+            moveDir = moveDir.add(sep.multiply(0.95)).normalize();
+        }
+
+        // Obstacle feelers: gently deflect around chairs, stools, tables, and wall corners
+        double desiredAngle = Math.atan2(moveDir.z, moveDir.x);
+        if (isBlockedAhead(desiredAngle, 0.95)) {
+            double leftAngle = desiredAngle - Math.toRadians(42);
+            double rightAngle = desiredAngle + Math.toRadians(42);
+            double wideLeft = desiredAngle - Math.toRadians(76);
+            double wideRight = desiredAngle + Math.toRadians(76);
+            boolean leftClear = !isBlockedAhead(leftAngle, 1.0);
+            boolean rightClear = !isBlockedAhead(rightAngle, 1.0);
+
+            if (leftClear && !rightClear) {
+                desiredAngle = leftAngle;
+                feelerBias = -1.0f;
+            } else if (rightClear && !leftClear) {
+                desiredAngle = rightAngle;
+                feelerBias = 1.0f;
+            } else if (leftClear && rightClear) {
+                desiredAngle = feelerBias >= 0 ? rightAngle : leftAngle;
+            } else if (!isBlockedAhead(wideLeft, 0.95)) {
+                desiredAngle = wideLeft;
+                feelerBias = -1.0f;
+            } else if (!isBlockedAhead(wideRight, 0.95)) {
+                desiredAngle = wideRight;
+                feelerBias = 1.0f;
+            }
+            moveDir = new Vec3d(Math.cos(desiredAngle), 0.0, Math.sin(desiredAngle));
+        }
+
+        // Smoothly turn head toward the steering direction
+        Vec3d lookPoint = bot.getPos().add(moveDir.multiply(4.0)).add(0, bot.getStandingEyeHeight() - 0.15, 0);
+        setDesiredLookAt(lookPoint);
+        applySmoothLook(WALK_TURN_SPEED);
+
+        // Project moveDir onto the bot's actual facing so movement feels natural even mid-turn
+        double yawRad = Math.toRadians(bot.getYaw());
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
+        float forward = (float) MathHelper.clamp(moveDir.x * fwdX + moveDir.z * fwdZ, -0.4, 1.0);
+        float strafe = (float) MathHelper.clamp(moveDir.x * rightX + moveDir.z * rightZ, -0.85, 0.85);
+
+        actionPack.setForward(forward);
+        actionPack.setStrafing(strafe);
+        actionPack.setSprinting(allowSprint && horizDistSq > SPRINT_DIST_SQ && forward > 0.7f);
+
+        // Stuck detection: strafe around furniture on strike 1, back off & re-target on strike 2
+        stuckWindowTicks++;
+        if (stuckWindowTicks >= STUCK_WINDOW_TICKS) {
+            Vec3d now = bot.getPos();
+            if (stuckAnchor != null && now.squaredDistanceTo(stuckAnchor) < STUCK_MIN_MOVE_SQ) {
+                stuckStrikes++;
+                if (stuckStrikes == 1) {
+                    float slide = feelerBias != 0 ? feelerBias * 0.85f : (bot.getRandom().nextBoolean() ? 0.85f : -0.85f);
+                    actionPack.setStrafing(slide);
+                    backoffStrafe = slide;
+                } else {
+                    backoffTicks = BACKOFF_DURATION_TICKS;
+                    backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
+                    actionPack.setSprinting(false);
+                }
+            } else {
+                stuckStrikes = 0;
+            }
+            stuckAnchor = now;
+            stuckWindowTicks = 0;
+        }
+
+        return false;
+    }
+
+    /**
+     * In tight luxury-train hallways where walls sit closely on both sides, if another
+     * alive player is approaching head-on within 2.8b, one player deterministically
+     * steps sideways against the wall/door recess so the other can squeeze past.
+     */
+    private boolean checkHallwayYield() {
+        double yawRad = Math.toRadians(bot.getYaw());
+        double fwdAngle = Math.atan2(Math.cos(yawRad), -Math.sin(yawRad));
+        boolean tightLeft = isBlockedAhead(fwdAngle - Math.PI * 0.5, 1.15);
+        boolean tightRight = isBlockedAhead(fwdAngle + Math.PI * 0.5, 1.15);
+        if (!tightLeft || !tightRight) return false;
+
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            double dx = other.getX() - bot.getX();
+            double dz = other.getZ() - bot.getZ();
+            double distSq = dx * dx + dz * dz;
+            if (distSq > 2.8 * 2.8 || distSq < 0.01) continue;
+            double dist = Math.sqrt(distSq);
+            double dotAhead = (dx * fwdX + dz * fwdZ) / dist;
+            if (dotAhead < 0.65) continue; // not directly in front of us
+
+            // Deterministic tie-breaker so only one of two bots yields
+            if (bot.getUuid().compareTo(other.getUuid()) > 0) {
+                yieldTicks = 28 + bot.getRandom().nextInt(18);
+                // Prefer stepping into a doorway recess if one side is slightly deeper
+                boolean leftDeeper = !isBlockedAhead(fwdAngle - Math.PI * 0.5, 0.85);
+                boolean rightDeeper = !isBlockedAhead(fwdAngle + Math.PI * 0.5, 0.85);
+                if (leftDeeper && !rightDeeper) {
+                    yieldStrafe = -0.85f;
+                } else if (rightDeeper && !leftDeeper) {
+                    yieldStrafe = 0.85f;
+                } else {
+                    yieldStrafe = bot.getRandom().nextBoolean() ? 0.8f : -0.8f;
+                }
+                setDesiredLookAt(other.getEyePos());
+                actionPack.setSprinting(false);
+                actionPack.setForward(0.0f);
+                actionPack.setStrafing(yieldStrafe);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Push gently away from nearby alive players so bots don't collide and stack. */
+    private Vec3d computeSeparation() {
+        double sx = 0.0;
+        double sz = 0.0;
+        double rSq = SEPARATION_RADIUS * SEPARATION_RADIUS;
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            double dx = bot.getX() - other.getX();
+            double dz = bot.getZ() - other.getZ();
+            double dSq = dx * dx + dz * dz;
+            if (dSq > 0.0001 && dSq < rSq) {
+                double d = Math.sqrt(dSq);
+                double weight = (SEPARATION_RADIUS - d) / SEPARATION_RADIUS;
+                sx += (dx / d) * weight;
+                sz += (dz / d) * weight;
+            }
+        }
+        return new Vec3d(sx, 0.0, sz);
+    }
+
+    /** Check whether walking {@code dist} blocks along {@code angleRad} hits a solid block or chair. */
+    private boolean isBlockedAhead(double angleRad, double dist) {
+        ServerWorld world = bot.getServerWorld();
+        double px = bot.getX() + Math.cos(angleRad) * dist;
+        double pz = bot.getZ() + Math.sin(angleRad) * dist;
+        BlockPos feet = BlockPos.ofFloored(px, bot.getY() + 0.25, pz);
+        BlockPos head = feet.up();
+        if (!world.isChunkLoaded(feet)) return false;
+        BlockState feetState = world.getBlockState(feet);
+        // Treat closed doors as passable for feelers (the door opener handles them)
+        if (feetState.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
+                || feetState.getBlock() instanceof net.minecraft.block.DoorBlock) {
+            return false;
+        }
+        return !feetState.getCollisionShape(world, feet).isEmpty()
+                || !world.getBlockState(head).getCollisionShape(world, head).isEmpty();
+    }
+
+    /**
+     * In {@code keys} door mode, check whether a {@link SmallDoorBlock} requires a key.
+     * Returns {@code true} if the door is unlocked or a matching key/lockpick was equipped.
+     */
+    private boolean tryEquipDoorKey(BlockPos pos) {
+        ServerWorld world = bot.getServerWorld();
+        BlockState state = world.getBlockState(pos);
+        if (!(state.getBlock() instanceof SmallDoorBlock)) return true;
+        BlockPos lower = state.get(SmallDoorBlock.HALF) == DoubleBlockHalf.LOWER ? pos : pos.down();
+        if (!(world.getBlockEntity(lower) instanceof SmallDoorBlockEntity doorBe)) return true;
+        if (doorBe.isOpen()) return true;
+        if (doorBe.isJammed()) return false;
+        String keyName = doorBe.getKeyName();
+        if (keyName == null || keyName.isEmpty()) return true;
+
+        int keySlot = WatheActions.selectHotbarSlot(bot, stack -> {
+            if (!stack.isOf(WatheItems.KEY)) return false;
+            LoreComponent lore = stack.get(DataComponentTypes.LORE);
+            return lore != null && !lore.lines().isEmpty()
+                    && lore.lines().getFirst().getString().equals(keyName);
+        });
+        if (keySlot >= 0) return true;
+        return WatheActions.selectHotbarSlot(bot, stack -> stack.isOf(WatheItems.LOCKPICK)) >= 0;
+    }
+}

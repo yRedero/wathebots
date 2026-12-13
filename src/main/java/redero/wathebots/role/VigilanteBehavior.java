@@ -1,0 +1,92 @@
+package redero.wathebots.role;
+
+import dev.doctor4t.wathe.index.tag.WatheItemTags;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import redero.wathebots.bot.BotController;
+import redero.wathebots.bot.BotPersonality;
+import redero.wathebots.game.WatheActions;
+
+/**
+ * Fallible vigilante behavior:
+ * <ul>
+ *   <li>Fires at firsthand knife suspects OR sufficiently confident rumors/body-proximity
+ *       suspicions in {@link redero.wathebots.bot.BotMemory} (can be swayed by framing killers!).</li>
+ *   <li>Accuracy roll driven by {@link BotPersonality#hitChance()} — misses still play sound,
+ *       muzzle flash, and cooldown via {@link WatheActions#tryShootMiss}.</li>
+ *   <li>Otherwise behaves like an alert passenger.</li>
+ * </ul>
+ */
+public class VigilanteBehavior implements RoleBehavior {
+    private static final double SHOOT_RANGE = 22.0;
+
+    private final InnocentBehavior fallback = new InnocentBehavior();
+    private int aimTicks;
+    private int shotCooldownTicks;
+
+    @Override
+    public void onStart(BotController ctx) {
+        fallback.onStart(ctx);
+        aimTicks = 0;
+        shotCooldownTicks = 0;
+    }
+
+    @Override
+    public void tick(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        if (shotCooldownTicks > 0) shotCooldownTicks--;
+
+        boolean hasGun = WatheActions.hasItem(bot, s -> s.isIn(WatheItemTags.GUNS));
+        if (hasGun && shotCooldownTicks == 0) {
+            ServerPlayerEntity suspect = findVisibleSuspect(ctx);
+            if (suspect != null) {
+                WatheActions.selectHotbarSlot(bot, s -> s.isIn(WatheItemTags.GUNS));
+                ctx.steering.stop();
+                ctx.steering.face(suspect.getEyePos());
+                if (aimTicks <= 0) {
+                    aimTicks = ctx.personality.reactionDelayTicks(ctx.random, 14, 34);
+                } else {
+                    aimTicks--;
+                    if (aimTicks == 0) {
+                        boolean hit = ctx.random.nextFloat() < ctx.personality.hitChance();
+                        boolean fired = hit
+                                ? WatheActions.tryShoot(bot, suspect)
+                                : WatheActions.tryShootMiss(bot, suspect.getName().getString());
+                        if (fired) {
+                            shotCooldownTicks = 60;
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+
+        aimTicks = 0;
+        fallback.tick(ctx);
+    }
+
+    private ServerPlayerEntity findVisibleSuspect(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        ServerWorld world = bot.getServerWorld();
+        long now = world.getTime();
+        float minConfidence = 0.50f + ctx.personality.caution * 0.25f;
+        if (ctx.personality.quirk == BotPersonality.Quirk.PARANOID) {
+            minConfidence -= 0.15f;
+        }
+
+        ServerPlayerEntity best = null;
+        double bestDistSq = SHOOT_RANGE * SHOOT_RANGE;
+
+        for (ServerPlayerEntity other : world.getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (ctx.memory.suspicionConfidence(other.getUuid(), now) < minConfidence) continue;
+            double dSq = other.squaredDistanceTo(bot);
+            if (dSq < bestDistSq && bot.canSee(other)) {
+                bestDistSq = dSq;
+                best = other;
+            }
+        }
+        return best;
+    }
+}

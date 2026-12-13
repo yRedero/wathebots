@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "wathebots",
+  "version": "${version}",
+  "name": "Wathe Bots",
+  "description": "Fake-player bots that fill WATHE lobbies and play the murder mystery game: roles, movement, personalities and (later) chat.",
+  "authors": [
+    "redero"
+  ],
+  "contact": {},
+  "license": "ARR",
+  "icon": "assets/wathebots/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "redero.wathebots.WatheBots"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*",
+    "wathe": "*",
+    "carpet": "*"
+  }
+}
