@@ -20,6 +20,7 @@ public class WatheBots implements ModInitializer {
         LOGGER.info("[wathebots] initializing");
 
         BotConfig.load();
+        redero.wathebots.net.SpeechPayloads.init();
         WatheGameBridge.init();
         BotsCommand.register();
 

@@ -525,6 +525,15 @@ public final class TrainNavGrid {
         return doorKeys.get(index(x, y, z));
     }
 
+    /** Find the first door cell matching {@code keyName} (used to locate a bot's assigned cabin). */
+    public BlockPos findDoorByKeyName(String keyName) {
+        if (keyName == null || keyName.isEmpty()) return null;
+        for (var e : doorKeys.entrySet()) {
+            if (keyName.equals(e.getValue())) return posOf(e.getKey());
+        }
+        return null;
+    }
+
     public BlockPos posOf(int idx) {
         int z = minZ + idx % sz;
         int rest = idx / sz;

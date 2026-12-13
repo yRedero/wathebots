@@ -67,6 +67,10 @@ public class Steering {
     private int yieldTicks;
     private float yieldStrafe;
     private int peaceSignTicks;
+    private int headNodTicks;
+    private int headShakeTicks;
+    private float animBaseYaw;
+    private float animBasePitch;
     private int doorCooldownTicks;
     private BlockPos pendingCloseCabinDoor;
     private int gaitTick;
@@ -169,13 +173,43 @@ public class Steering {
         }
     }
 
-    /** Advance smooth head rotation (and any active peace-sign crouch rhythm) when standing still or sitting. */
+    /** Brief non-verbal vertical head nod (agreement / greeting). */
+    public void triggerHeadNod() {
+        if (headNodTicks <= 0 && headShakeTicks <= 0) {
+            headNodTicks = 18;
+            animBaseYaw = bot.getYaw();
+            animBasePitch = bot.getPitch();
+        }
+    }
+
+    /** Brief non-verbal horizontal head shake (suspicion / disagreement). */
+    public void triggerHeadShake() {
+        if (headShakeTicks <= 0 && headNodTicks <= 0) {
+            headShakeTicks = 20;
+            animBaseYaw = bot.getYaw();
+            animBasePitch = bot.getPitch();
+        }
+    }
+
+    /** Advance smooth head rotation (and any active peace-sign/nod/shake rhythm) when standing still or sitting. */
     public void tickIdleLook() {
         if (peaceSignTicks > 0) {
             peaceSignTicks--;
             // 2–3 quick crouch taps: 4 ticks down, 4 ticks up
             actionPack.setSneaking((peaceSignTicks / 4) % 2 == 1 && peaceSignTicks > 0);
             if (peaceSignTicks == 0) actionPack.setSneaking(false);
+        }
+        if (headNodTicks > 0) {
+            headNodTicks--;
+            float offset = (float) Math.sin((18 - headNodTicks) * 0.65) * 14.0f;
+            actionPack.look(animBaseYaw, MathHelper.clamp(animBasePitch + offset, -75.0f, 75.0f));
+            return;
+        }
+        if (headShakeTicks > 0) {
+            headShakeTicks--;
+            float offset = (float) Math.sin((20 - headShakeTicks) * 0.72) * 18.0f;
+            actionPack.look(animBaseYaw + offset, MathHelper.clamp(animBasePitch, -75.0f, 75.0f));
+            return;
         }
         if (hasDesiredLook) {
             applySmoothLook(IDLE_TURN_SPEED);
@@ -319,6 +353,16 @@ public class Steering {
             if (door.isPresent()) {
                 BlockPos d = door.get();
                 if ("keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {
+                    // Fallback: if trapped inside another player's cabin, press the custom door-side exit button
+                    Optional<BlockPos> exitBtn = NavTargets.findDoorExitButton(bot.getServerWorld(), d);
+                    if (exitBtn.isPresent()) {
+                        BlockPos btn = exitBtn.get();
+                        setDesiredLookAt(btn.toCenterPos());
+                        applySmoothLook(ALERT_TURN_SPEED);
+                        NavTargets.interactBlock(bot, btn);
+                        doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                        return false;
+                    }
                     doorCooldownTicks = DOOR_COOLDOWN_TICKS;
                     backoffTicks = BACKOFF_DURATION_TICKS;
                     backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;

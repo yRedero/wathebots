@@ -63,7 +63,13 @@ public class BotController {
         /** Pause calmly in an open social/cabin area and glance around smoothly. */
         LINGER,
         /** Low/moderate-priority mood task: head to an open-sky spot for fresh air. */
-        FRESH_AIR
+        FRESH_AIR,
+        /** Low/moderate-priority mood task: grab food from a platter and eat it. */
+        EAT,
+        /** Low/moderate-priority mood task: grab a drink from a tray and drink it. */
+        DRINK,
+        /** Low/moderate-priority mood task: sleep in own cabin bed (or nearby unoccupied bed). */
+        SLEEP
     }
 
     private RoleBehavior behavior;
@@ -77,6 +83,9 @@ public class BotController {
     // Long-term activity goal state
     private ActivityGoal activityGoal = ActivityGoal.VISIT_CAR;
     private BlockPos targetSeat;
+    private BlockPos targetTaskPos;
+    private BlockPos homeDoorPos;
+    private int consumeTicks;
     private int goalTimerTicks;
     private int nextIdleLookTick;
 
@@ -135,6 +144,10 @@ public class BotController {
         this.memory.reset();
         if (bot.hasVehicle()) bot.stopRiding();
         this.seated = false;
+        this.targetSeat = null;
+        this.targetTaskPos = null;
+        this.homeDoorPos = null;
+        this.consumeTicks = 0;
         this.navGoal = null;
         this.buriedSamples = 0;
         this.lastSneakState.clear();
@@ -194,6 +207,9 @@ public class BotController {
         this.reboardTarget = null;
         this.activityGoal = ActivityGoal.VISIT_CAR;
         this.targetSeat = null;
+        this.targetTaskPos = null;
+        this.homeDoorPos = null;
+        this.consumeTicks = 0;
         this.goalTimerTicks = 0;
         this.seated = false;
         this.lastSeatPos = null;
@@ -322,9 +338,14 @@ public class BotController {
                 int count = sneakTapCount.getOrDefault(id, 0) + 1;
                 sneakTapCount.put(id, count);
                 sneakTapWindow.put(id, age + 35);
-                if (count >= 2 && !memory.isSuspectedKiller(id, now)) {
+                if (count >= 2) {
                     steering.face(other.getEyePos());
-                    steering.triggerPeaceSign();
+                    if (!memory.isSuspectedKiller(id, now)) {
+                        steering.triggerPeaceSign();
+                        steering.triggerHeadNod();
+                    } else {
+                        steering.triggerHeadShake();
+                    }
                     greetingCooldown.put(id, age + 140);
                     sneakTapCount.remove(id);
                 }
@@ -443,6 +464,105 @@ public class BotController {
                     goalTimerTicks = 180;
                 }
             }
+            case EAT, DRINK -> {
+                boolean wantDrink = activityGoal == ActivityGoal.DRINK;
+                if (consumeTicks > 0) {
+                    consumeTicks--;
+                    if (!bot.isUsingItem()) {
+                        var act = bot.getMainHandStack().getUseAction();
+                        if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
+                            bot.setCurrentHand(net.minecraft.util.Hand.MAIN_HAND);
+                        } else {
+                            // Finished eating/drinking or empty hand
+                            consumeTicks = 0;
+                            redero.wathebots.game.WatheActions.selectEmptyHand(bot);
+                            pickNextActivityGoal();
+                        }
+                    }
+                    return;
+                }
+                if (targetTaskPos == null) {
+                    Optional<BlockPos> tray = NavTargets.findNearbyFoodOrDrinkTray(
+                            bot.getServerWorld(), bot.getBlockPos(), wantDrink, 18);
+                    if (tray.isPresent()) {
+                        targetTaskPos = tray.get();
+                        moveTo(targetTaskPos.toCenterPos(), false);
+                    } else {
+                        // Move toward another car to look for a platter/tray
+                        activityGoal = ActivityGoal.VISIT_CAR;
+                    }
+                    return;
+                }
+                if (bot.squaredDistanceTo(targetTaskPos.toCenterPos()) <= 2.6 * 2.6) {
+                    steering.stop();
+                    steering.face(targetTaskPos.toCenterPos());
+                    redero.wathebots.game.WatheActions.selectEmptyHand(bot);
+                    NavTargets.interactBlock(bot, targetTaskPos);
+                    var act = bot.getMainHandStack().getUseAction();
+                    if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
+                        bot.setCurrentHand(net.minecraft.util.Hand.MAIN_HAND);
+                        consumeTicks = 50;
+                        memory.addClue(wantDrink ? "DRINK" : "EAT", name, "x=" + bot.getBlockX(),
+                                bot.getServerWorld().getTime(), 0.7f);
+                    } else {
+                        targetTaskPos = null;
+                        pickNextActivityGoal();
+                    }
+                    return;
+                }
+                if (steering.tick()) {
+                    targetTaskPos = null;
+                    pickNextActivityGoal();
+                }
+            }
+            case SLEEP -> {
+                if (bot.isSleeping()) {
+                    goalTimerTicks--;
+                    boolean stillNeedsSleep = false;
+                    try {
+                        stillNeedsSleep = PlayerMoodComponent.KEY.get(bot).tasks.containsKey(PlayerMoodComponent.Task.SLEEP);
+                    } catch (Exception ignored) {}
+                    if (goalTimerTicks <= 0 || !stillNeedsSleep) {
+                        bot.wakeUp();
+                        targetTaskPos = null;
+                        pickNextActivityGoal();
+                    }
+                    return;
+                }
+                if (targetTaskPos == null) {
+                    ensureHomeDoorDiscovered();
+                    BlockPos searchOrigin = homeDoorPos != null ? homeDoorPos : bot.getBlockPos();
+                    Optional<BlockPos> bed = NavTargets.findNearbyBed(bot.getServerWorld(), searchOrigin, 12);
+                    if (bed.isEmpty() && homeDoorPos != null) {
+                        bed = NavTargets.findNearbyBed(bot.getServerWorld(), bot.getBlockPos(), 16);
+                    }
+                    if (bed.isPresent()) {
+                        targetTaskPos = bed.get();
+                        moveTo(targetTaskPos.toCenterPos(), false);
+                    } else {
+                        activityGoal = ActivityGoal.VISIT_CAR;
+                    }
+                    return;
+                }
+                if (bot.squaredDistanceTo(targetTaskPos.toCenterPos()) <= 2.8 * 2.8) {
+                    steering.stop();
+                    steering.face(targetTaskPos.toCenterPos());
+                    NavTargets.interactBlock(bot, targetTaskPos);
+                    if (bot.isSleeping()) {
+                        goalTimerTicks = 240; // up to 12s nap
+                        memory.addClue("SLEEP", name, "x=" + bot.getBlockX(),
+                                bot.getServerWorld().getTime(), 0.7f);
+                    } else {
+                        targetTaskPos = null;
+                        pickNextActivityGoal();
+                    }
+                    return;
+                }
+                if (steering.tick()) {
+                    targetTaskPos = null;
+                    pickNextActivityGoal();
+                }
+            }
             case VISIT_CAR -> {
                 if (!steering.hasTarget()) {
                     Optional<Vec3d> target = Optional.empty();
@@ -475,6 +595,8 @@ public class BotController {
 
     private void pickNextActivityGoal() {
         targetSeat = null;
+        targetTaskPos = null;
+        consumeTicks = 0;
         navGoal = null; // drop any pending path for the previous goal
         AsyncPathfinder.cancel(bot.getUuid());
         boolean inCorridor = false;
@@ -487,12 +609,29 @@ public class BotController {
         try {
             PlayerMoodComponent moodComp = PlayerMoodComponent.KEY.get(bot);
             float mood = moodComp.getMood();
-            if (mood < 0.72f && moodComp.tasks.containsKey(PlayerMoodComponent.Task.OUTSIDE)) {
-                float urge = mood < 0.35f ? 0.85f : 0.40f;
+            if (mood < 0.78f && !moodComp.tasks.isEmpty()) {
+                float urge = mood < 0.35f ? 0.85f : 0.42f;
                 if (random.nextFloat() < urge) {
-                    activityGoal = ActivityGoal.FRESH_AIR;
-                    pauseTicks = 10 + random.nextInt(20);
-                    return;
+                    if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.OUTSIDE)) {
+                        activityGoal = ActivityGoal.FRESH_AIR;
+                        pauseTicks = 10 + random.nextInt(20);
+                        return;
+                    }
+                    if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.DRINK)) {
+                        activityGoal = ActivityGoal.DRINK;
+                        pauseTicks = 10 + random.nextInt(20);
+                        return;
+                    }
+                    if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.EAT)) {
+                        activityGoal = ActivityGoal.EAT;
+                        pauseTicks = 10 + random.nextInt(20);
+                        return;
+                    }
+                    if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.SLEEP)) {
+                        activityGoal = ActivityGoal.SLEEP;
+                        pauseTicks = 10 + random.nextInt(20);
+                        return;
+                    }
                 }
             }
         } catch (Exception ignored) {}
@@ -622,6 +761,19 @@ public class BotController {
         String offhand = keyNameOf(bot.getOffHandStack());
         if (offhand != null) keys.add(offhand);
         return keys;
+    }
+
+    private void ensureHomeDoorDiscovered() {
+        if (homeDoorPos != null) return;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return;
+        for (String keyName : collectKeyNames()) {
+            BlockPos found = grid.findDoorByKeyName(keyName);
+            if (found != null) {
+                homeDoorPos = found;
+                return;
+            }
+        }
     }
 
     private static String keyNameOf(ItemStack stack) {

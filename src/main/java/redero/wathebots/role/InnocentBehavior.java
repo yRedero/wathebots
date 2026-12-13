@@ -123,6 +123,17 @@ public class InnocentBehavior implements RoleBehavior {
                             ctx.memory.reportSuspicion(
                                     s.playerId(), "left_crime_scene", retraceConf, now + 20L * 35L);
                         }
+                        // Paired-disappearance clue: if we know the victim's owner, check who they were last seen alone with
+                        java.util.UUID victimId = inspectingBody.getPlayerUuid();
+                        if (victimId != null) {
+                            ctx.memory.lastSeenWith(victimId, now, 20L * 45L).ifPresent(pair -> {
+                                java.util.UUID partnerId = pair.a().equals(victimId) ? pair.b() : pair.a();
+                                String partnerName = pair.a().equals(victimId) ? pair.nameB() : pair.nameA();
+                                ctx.memory.reportSuspicion(partnerId, "paired_last_seen", 0.65f, now + 20L * 45L);
+                                ctx.memory.addClue("PAIRED_LAST_SEEN", partnerName, "victim=" + victimId, now, 0.65f);
+                                ctx.steering.triggerHeadShake();
+                            });
+                        }
                     }
                     ctx.memory.markBodyInvestigated(inspectingBody.getUuid());
                     inspectingBody = null;

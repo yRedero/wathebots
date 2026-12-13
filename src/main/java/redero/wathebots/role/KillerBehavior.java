@@ -94,6 +94,44 @@ public class KillerBehavior implements RoleBehavior {
             lateRound = remaining > 0 && remaining < 20 * 120; // under 2 minutes left
         } catch (Exception ignored) {}
 
+        // Active evidence cleanup: if carrying a BODY_BAG and a corpse is nearby with 0 witnesses, bag it
+        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.BODY_BAG)) && ctx.canUseRoof()) {
+            var bodies = bot.getServerWorld().getEntitiesByClass(
+                    dev.doctor4t.wathe.entity.PlayerBodyEntity.class,
+                    bot.getBoundingBox().expand(4.0),
+                    b -> !b.isRemoved());
+            if (!bodies.isEmpty()) {
+                var body = bodies.get(0);
+                if (bot.squaredDistanceTo(body) <= 3.0 * 3.0) {
+                    if (WatheActions.tryBagBody(bot, body)) {
+                        holsterDelayTicks = 6;
+                        return;
+                    }
+                } else {
+                    ctx.moveTo(body.getPos(), false);
+                    ctx.steering.tick();
+                    return;
+                }
+            }
+        }
+
+        // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door, jam it open
+        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
+                && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)
+                && ctx.canUseRoof()) {
+            var grid = redero.wathebots.nav.NavGridManager.get();
+            if (grid != null && grid.isComplete()) {
+                var door = grid.nearestRoofFrom(bot.getBlockPos());
+                if (door != null && grid.isDoor(door.getX(), door.getY(), door.getZ())
+                        && bot.squaredDistanceTo(door.toCenterPos()) <= 3.0 * 3.0) {
+                    if (WatheActions.tryCrowbarDoor(bot, door)) {
+                        holsterDelayTicks = 6;
+                        return;
+                    }
+                }
+            }
+        }
+
         if ((cooldownWalkAwayTicks > 0 && !(blackout && cooldownWalkAwayTicks < 100)) || !knifeReady) {
             if (cooldownWalkAwayTicks > 0) cooldownWalkAwayTicks--;
             holsterKnife(bot);
@@ -145,7 +183,11 @@ public class KillerBehavior implements RoleBehavior {
             }
 
             if (!canKill) {
-                // Too many eyes — keep the knife hidden and act natural
+                // Too many eyes — optionally drop a firecracker distraction, then keep knife hidden
+                if (witnesses.size() >= 2 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
+                        && ctx.random.nextFloat() < 0.35f) {
+                    WatheActions.tryUseFirecracker(bot);
+                }
                 holsterKnife(bot);
                 reactionTicks = 0;
                 cooldownWalkAwayTicks = 40 + ctx.random.nextInt(60);
@@ -241,13 +283,29 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        // 4. High-crazy killers with 300+ may trigger Psycho Mode
+        // 3b. Distraction firecracker (10)
+        if (balance >= 10
+                && ctx.personality.aggression > 0.35f
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
+            WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
+            return;
+        }
+
+        // 4. High-caution killers buy a Body Bag (200) to clean up evidence
+        if (balance >= 200
+                && ctx.personality.caution > 0.55f
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.BODY_BAG))) {
+            WatheActions.tryBuy(bot, WatheItems.BODY_BAG);
+            return;
+        }
+
+        // 5. High-crazy killers with 300+ may trigger Psycho Mode
         if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.35f) {
             WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE);
             return;
         }
 
-        // 5. Bold killers with 200+ trigger a Blackout right before hunting
+        // 6. Bold killers with 200+ trigger a Blackout right before hunting
         if (balance >= 200 && cooldownWalkAwayTicks <= 40
                 && ctx.personality.aggression > 0.4f && ctx.random.nextFloat() < 0.4f) {
             WatheActions.tryBuy(bot, WatheItems.BLACKOUT);

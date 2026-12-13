@@ -32,6 +32,9 @@ public class BotMemory {
     /** Structured talking point / clue stored for later deduction or SpeechIntent serialization. */
     public record Clue(String type, String subject, String detail, long tick, float confidence) {}
 
+    /** Two players sighted close together (used for paired-disappearance deductions). */
+    public record PairObservation(UUID a, UUID b, String nameA, String nameB, long tick) {}
+
     private record Suspicion(float confidence, String reason, long untilTick) {}
 
     private final Map<UUID, Sighting> sightings = new HashMap<>();
@@ -44,6 +47,8 @@ public class BotMemory {
     private final Map<Integer, Long> visitedSegments = new HashMap<>();
     /** Rolling buffer of structured clues (capped at 12) for future speech/deduction. */
     private final Deque<Clue> clues = new ArrayDeque<>();
+    /** Rolling buffer of recent pair sightings (capped at 16). */
+    private final Deque<PairObservation> pairs = new ArrayDeque<>();
     private final Set<UUID> investigatedBodies = new HashSet<>();
     private PlayerBodyEntity nearestUnseenBody;
 
@@ -54,8 +59,21 @@ public class BotMemory {
         cleanSightings.clear();
         visitedSegments.clear();
         clues.clear();
+        pairs.clear();
         investigatedBodies.clear();
         nearestUnseenBody = null;
+    }
+
+    /** Return the most recent player seen alone/close with {@code victimId} within {@code maxAgeTicks}. */
+    public Optional<PairObservation> lastSeenWith(UUID victimId, long now, long maxAgeTicks) {
+        PairObservation latest = null;
+        for (PairObservation p : pairs) {
+            if (now - p.tick > maxAgeTicks) continue;
+            if (p.a.equals(victimId) || p.b.equals(victimId)) {
+                latest = p;
+            }
+        }
+        return Optional.ofNullable(latest);
     }
 
     public void addClue(String type, String subject, String detail, long tick, float confidence) {
@@ -226,11 +244,13 @@ public class BotMemory {
 
         // Players (strictly on-screen FOV + unobstructed LOS)
         double sightSq = SIGHT_RANGE * SIGHT_RANGE;
+        List<ServerPlayerEntity> visibleNow = new ArrayList<>();
         for (ServerPlayerEntity other : world.getPlayers()) {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
             if (other.squaredDistanceTo(observer) > sightSq) continue;
             if (!isInFieldOfView(observer, other.getEyePos())) continue;
             if (!observer.canSee(other)) continue;
+            visibleNow.add(other);
 
             ItemStack main = other.getMainHandStack();
             boolean knife = main.isOf(WatheItems.KNIFE);
@@ -250,6 +270,17 @@ public class BotMemory {
                 cleanSightings.remove(other.getUuid());
             } else {
                 cleanSightings.merge(other.getUuid(), 1, Integer::sum);
+            }
+        }
+
+        // Record paired-disappearance observations when 2 players are seen close together
+        if (visibleNow.size() == 2) {
+            ServerPlayerEntity p1 = visibleNow.get(0);
+            ServerPlayerEntity p2 = visibleNow.get(1);
+            if (p1.squaredDistanceTo(p2) <= 5.5 * 5.5) {
+                pairs.addLast(new PairObservation(p1.getUuid(), p2.getUuid(),
+                        p1.getName().getString(), p2.getName().getString(), now));
+                while (pairs.size() > 16) pairs.removeFirst();
             }
         }
 

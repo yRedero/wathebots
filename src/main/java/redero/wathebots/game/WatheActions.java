@@ -4,7 +4,10 @@ import dev.doctor4t.wathe.block.SmallDoorBlock;
 import dev.doctor4t.wathe.block_entity.DoorBlockEntity;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
 import dev.doctor4t.wathe.cca.PlayerShopComponent;
+import dev.doctor4t.wathe.entity.FirecrackerEntity;
+import dev.doctor4t.wathe.entity.PlayerBodyEntity;
 import dev.doctor4t.wathe.game.GameConstants;
+import dev.doctor4t.wathe.index.WatheEntities;
 import dev.doctor4t.wathe.index.WatheItems;
 import dev.doctor4t.wathe.index.tag.WatheItemTags;
 import dev.doctor4t.wathe.network.GunShootPayload;
@@ -22,6 +25,8 @@ import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.math.BlockPos;
@@ -178,6 +183,50 @@ public final class WatheActions {
         BotRegistry.broadcastNoise(world, lower.toCenterPos(), 22.0,
                 killer.getUuid(), "crowbar", 0.85f);
         LOGGER.info("[wathebots] {} crowbarred door at {}", killer.getName().getString(), lower);
+        return true;
+    }
+
+    /**
+     * Drop a {@link WatheItems#FIRECRACKER} at the killer's feet as a noise distraction.
+     */
+    public static boolean tryUseFirecracker(ServerPlayerEntity killer) {
+        if (!killer.isAlive() || killer.isSpectator()) return false;
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
+        var world = killer.getServerWorld();
+        FirecrackerEntity fc = WatheEntities.FIRECRACKER.create(world);
+        if (fc == null) return false;
+        fc.setPosition(killer.getX(), killer.getY(), killer.getZ());
+        fc.setYaw(killer.getHeadYaw());
+        world.spawnEntity(fc);
+        if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
+        killer.swingHand(Hand.MAIN_HAND);
+        BotRegistry.broadcastNoise(world, killer.getPos(), 26.0,
+                killer.getUuid(), "firecracker", 0.95f);
+        LOGGER.info("[wathebots] {} dropped a firecracker at {}", killer.getName().getString(), killer.getBlockPos());
+        return true;
+    }
+
+    /**
+     * Bag a {@link PlayerBodyEntity} with a {@link WatheItems#BODY_BAG} to hide evidence.
+     */
+    public static boolean tryBagBody(ServerPlayerEntity killer, PlayerBodyEntity body) {
+        if (!killer.isAlive() || killer.isSpectator() || body == null || body.isRemoved()) return false;
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        if (killer.squaredDistanceTo(body) > 3.2 * 3.2) return false;
+        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
+        var world = killer.getServerWorld();
+        body.discard();
+        world.playSound(null, body.getX(), body.getY() + 0.1f, body.getZ(),
+                SoundEvents.ITEM_BUNDLE_INSERT, SoundCategory.PLAYERS, 0.5f,
+                1.0f + world.random.nextFloat() * 0.1f - 0.05f);
+        if (!killer.isCreative()) {
+            killer.getMainHandStack().decrement(1);
+            killer.getItemCooldownManager().set(
+                    WatheItems.BODY_BAG, GameConstants.ITEM_COOLDOWNS.getOrDefault(WatheItems.BODY_BAG, 200));
+        }
+        killer.swingHand(Hand.MAIN_HAND);
+        LOGGER.info("[wathebots] {} bagged a body at {}", killer.getName().getString(), body.getBlockPos());
         return true;
     }
 

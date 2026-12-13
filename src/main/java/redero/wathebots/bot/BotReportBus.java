@@ -50,7 +50,18 @@ public final class BotReportBus {
                 reporter.name, suspectName, fabricated ? "FRAME" : "witness", chatMessage);
 
         // Always record as a structured Clue for future SpeechIntent/LLM/TTS
-        reporter.memory.addClue(fabricated ? "FRAME" : "REPORT", suspectName, chatMessage, now, baseConfidence);
+        String clueType = fabricated ? "FRAME" : "REPORT";
+        reporter.memory.addClue(clueType, suspectName, chatMessage, now, baseConfidence);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        reporter.bot.getUuidAsString(),
+                        reporter.name,
+                        fabricated ? "gaslight" : "accusation",
+                        clueType,
+                        suspectName,
+                        chatMessage,
+                        baseConfidence));
 
         if (BotConfig.get().debugClues) {
             Text dbg = Text.literal("[clue] " + reporter.name + " -> " + suspectName

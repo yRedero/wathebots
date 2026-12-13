@@ -1,8 +1,13 @@
 package redero.wathebots.bot.movement;
 
 import dev.doctor4t.wathe.block.DoorPartBlock;
+import dev.doctor4t.wathe.block.DrinkTrayBlock;
+import dev.doctor4t.wathe.block.FoodPlatterBlock;
 import dev.doctor4t.wathe.block.MountableBlock;
+import dev.doctor4t.wathe.block.TrimmedBedBlock;
+import dev.doctor4t.wathe.block.WatheButtonBlock;
 import dev.doctor4t.wathe.block.entity.SeatEntity;
+import dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity;
 import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
 import dev.doctor4t.wathe.index.WatheEntities;
 import net.minecraft.block.BlockState;
@@ -10,6 +15,7 @@ import net.minecraft.block.DoorBlock;
 import net.minecraft.entity.Entity;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
@@ -218,5 +224,87 @@ public final class NavTargets {
             }
         }
         return Optional.empty();
+    }
+
+    /**
+     * Find a nearby {@link FoodPlatterBlock} or {@link DrinkTrayBlock} that still has stored items.
+     */
+    public static Optional<BlockPos> findNearbyFoodOrDrinkTray(ServerWorld world, BlockPos origin, boolean wantDrink, int radius) {
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos pos = origin.add(dx, dy, dz);
+                    if (!world.isChunkLoaded(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    boolean isDrinkBlock = state.getBlock() instanceof DrinkTrayBlock;
+                    boolean isFoodBlock = state.getBlock() instanceof FoodPlatterBlock && !isDrinkBlock;
+                    if (wantDrink ? !isDrinkBlock : !isFoodBlock) continue;
+                    if (!(world.getBlockEntity(pos) instanceof BeveragePlateBlockEntity plate)) continue;
+                    if (plate.getStoredItems().isEmpty()) continue;
+                    double dSq = pos.getSquaredDistance(origin);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        best = pos;
+                    }
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /**
+     * Find an unoccupied {@link TrimmedBedBlock} near {@code origin}.
+     */
+    public static Optional<BlockPos> findNearbyBed(ServerWorld world, BlockPos origin, int radius) {
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos pos = origin.add(dx, dy, dz);
+                    if (!world.isChunkLoaded(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    if (!(state.getBlock() instanceof TrimmedBedBlock)) continue;
+                    if (state.get(TrimmedBedBlock.OCCUPIED)) continue;
+                    double dSq = pos.getSquaredDistance(origin);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        best = pos;
+                    }
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /**
+     * Find an active custom door-side exit button ({@link WatheButtonBlock}) adjacent to {@code doorPos}.
+     * Used when a bot is inside another player's cabin and cannot unlock the door normally.
+     */
+    public static Optional<BlockPos> findDoorExitButton(ServerWorld world, BlockPos doorPos) {
+        for (BlockPos p : BlockPos.iterateOutwards(doorPos, 1, 1, 1)) {
+            if (p.equals(doorPos) || !world.isChunkLoaded(p)) continue;
+            BlockState st = world.getBlockState(p);
+            if (st.getBlock() instanceof WatheButtonBlock && st.get(WatheButtonBlock.ACTIVE)) {
+                return Optional.of(p.toImmutable());
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Reach- and LOS-checked server-side right-click on {@code pos}.
+     */
+    public static boolean interactBlock(ServerPlayerEntity bot, BlockPos pos) {
+        ServerWorld world = bot.getServerWorld();
+        if (!world.isChunkLoaded(pos)) return false;
+        if (bot.getEyePos().squaredDistanceTo(pos.toCenterPos()) > 3.6 * 3.6) return false;
+        if (!hasClearBlockSight(world, bot, pos)) return false;
+        BlockState state = world.getBlockState(pos);
+        BlockHitResult hit = new BlockHitResult(pos.toCenterPos(), Direction.UP, pos, false);
+        var res = bot.interactionManager.interactBlock(bot, world, bot.getMainHandStack(), Hand.MAIN_HAND, hit);
+        return res.isAccepted() || state.getBlock() instanceof WatheButtonBlock;
     }
 }
