@@ -88,6 +88,17 @@ public class BotController {
     private int consumeTicks;
     private int goalTimerTicks;
     private int nextIdleLookTick;
+    private int nextSocialTalkTick;
+
+    // Exterior roof-climb / ledge-ambush state machine
+    private enum RoofPhase {
+        NONE, APPROACH_INSIDE, OPEN_DOOR, STEP_OUTSIDE, SLIDE_TO_LADDER, CLIMB_LADDER, STEP_ONTO_ROOF, AMBUSH_LEDGE
+    }
+    private RoofPhase roofPhase = RoofPhase.NONE;
+    private TrainNavGrid.RoofRoute roofRoute;
+    private boolean roofForceOpen;
+    private boolean roofAmbushOnly;
+    private int roofTimerTicks;
 
     // Seat re-sit guard: after leaving a seat (timer expiry OR forced dismount,
     // e.g. a killer breaking off a stalk) the bot remembers it and ignores both
@@ -148,6 +159,9 @@ public class BotController {
         this.targetTaskPos = null;
         this.homeDoorPos = null;
         this.consumeTicks = 0;
+        this.roofPhase = RoofPhase.NONE;
+        this.roofRoute = null;
+        this.roofTimerTicks = 0;
         this.navGoal = null;
         this.buriedSamples = 0;
         this.lastSneakState.clear();
@@ -210,6 +224,9 @@ public class BotController {
         this.targetTaskPos = null;
         this.homeDoorPos = null;
         this.consumeTicks = 0;
+        this.roofPhase = RoofPhase.NONE;
+        this.roofRoute = null;
+        this.roofTimerTicks = 0;
         this.goalTimerTicks = 0;
         this.seated = false;
         this.lastSeatPos = null;
@@ -306,6 +323,12 @@ public class BotController {
             LOGGER.info("[wathebots] {} picked up a gun and switched to VigilanteBehavior", name);
         }
 
+        // Active exterior roof-climb / ledge-ambush state machine overrides normal behavior
+        if (roofPhase != RoofPhase.NONE) {
+            tickRoofRoute();
+            return;
+        }
+
         if (behavior != null) {
             behavior.tick(this);
         } else {
@@ -343,6 +366,7 @@ public class BotController {
                     if (!memory.isSuspectedKiller(id, now)) {
                         steering.triggerPeaceSign();
                         steering.triggerHeadNod();
+                        memory.adjustTrust(id, 0.12f);
                     } else {
                         steering.triggerHeadShake();
                     }
@@ -674,6 +698,195 @@ public class BotController {
         }
     }
 
+    /**
+     * Start a verified exterior route from vestibule door → outside bar → ladder → roof
+     * (or stop on the outside bar in ambush mode).
+     */
+    public boolean commandClimbRoof(boolean forceOpen, boolean ambushOnly) {
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return false;
+        TrainNavGrid.RoofRoute route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
+        if (route == null) return false;
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        targetSeat = null;
+        pauseTicks = 0;
+        roofRoute = route;
+        roofForceOpen = forceOpen;
+        roofAmbushOnly = ambushOnly;
+        roofTimerTicks = 0;
+        roofPhase = RoofPhase.APPROACH_INSIDE;
+        moveTo(route.insideStand().toCenterPos(), false);
+        LOGGER.info("[wathebots] {} starting roof route: door={} outside={} ladder={} roof={} ambush={}",
+                name, route.doorPos(), route.outsideStand(), route.ladderBase(), route.roofStand(), ambushOnly);
+        return true;
+    }
+
+    public boolean isClimbingRoof() {
+        return roofPhase != RoofPhase.NONE;
+    }
+
+    public boolean isAmbushingLedge() {
+        return roofPhase == RoofPhase.AMBUSH_LEDGE;
+    }
+
+    public TrainNavGrid.RoofRoute activeRoofRoute() {
+        return roofRoute;
+    }
+
+    public void abortRoofRoute() {
+        roofPhase = RoofPhase.NONE;
+        roofRoute = null;
+        roofTimerTicks = 0;
+        steering.holdStill();
+    }
+
+    private void tickRoofRoute() {
+        if (roofRoute == null) {
+            abortRoofRoute();
+            return;
+        }
+        roofTimerTicks++;
+        // Safety check: fell off the train
+        if (bot.getY() < roofRoute.doorPos().getY() - 1.5) {
+            LOGGER.warn("[wathebots] {} slipped off during roof phase {} at {}", name, roofPhase, bot.getPos());
+            abortRoofRoute();
+            return;
+        }
+        // Global timeout (30s for climb, 45s for ambush)
+        int maxTicks = roofPhase == RoofPhase.AMBUSH_LEDGE ? 900 : 600;
+        if (roofTimerTicks > maxTicks) {
+            LOGGER.info("[wathebots] {} roof route timed out in phase {} at {}", name, roofPhase, bot.getPos());
+            abortRoofRoute();
+            return;
+        }
+
+        var d = roofRoute.towardWall();
+        Vec3d doorCenter = roofRoute.doorPos().toCenterPos();
+        // Keep the player hitbox (r=0.30) cleanly CLEAR of the train wall corner while sliding sideways!
+        // Block center (0.5) keeps the edge 0.20 clear of the wall and still squarely on the 0.5-wide gold_ledge.
+        Vec3d outsideHug = new Vec3d(
+                roofRoute.outsideStand().getX() + 0.5 - d.getOffsetX() * 0.05,
+                roofRoute.outsideStand().getY(),
+                roofRoute.outsideStand().getZ() + 0.5 - d.getOffsetZ() * 0.05);
+        Vec3d ladderHug = new Vec3d(
+                roofRoute.ladderBase().getX() + 0.5 - d.getOffsetX() * 0.05,
+                roofRoute.ladderBase().getY(),
+                roofRoute.ladderBase().getZ() + 0.5 - d.getOffsetZ() * 0.05);
+
+        switch (roofPhase) {
+            case APPROACH_INSIDE -> {
+                Vec3d insideTarget = roofRoute.insideStand().toCenterPos();
+                double dx = insideTarget.x - bot.getX();
+                double dz = insideTarget.z - bot.getZ();
+                if (dx * dx + dz * dz <= 1.2 * 1.2) {
+                    steering.stop();
+                    roofPhase = RoofPhase.OPEN_DOOR;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                if (steering.tick()) {
+                    // Close enough or path finished — proceed to door check
+                    steering.walkPreciselyTo(insideTarget, 0.7f);
+                }
+            }
+            case OPEN_DOOR -> {
+                steering.holdStill();
+                steering.face(doorCenter);
+                var world = bot.getServerWorld();
+                var st = world.getBlockState(roofRoute.doorPos());
+                boolean isOpen = st.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
+                        && st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN);
+                if (!isOpen) {
+                    if (roofTimerTicks == 3) {
+                        var be = world.getBlockEntity(roofRoute.doorPos());
+                        if (be instanceof dev.doctor4t.wathe.block_entity.DoorBlockEntity doorBe) {
+                            if (redero.wathebots.game.WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
+                                    && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) {
+                                redero.wathebots.game.WatheActions.tryCrowbarDoor(bot, roofRoute.doorPos());
+                            } else if (roofForceOpen) {
+                                doorBe.toggle(false);
+                            } else {
+                                NavTargets.interactBlock(bot, roofRoute.doorPos());
+                            }
+                        }
+                    }
+                    if (roofTimerTicks > 40) {
+                        LOGGER.warn("[wathebots] {} could not open exterior door {}", name, roofRoute.doorPos());
+                        abortRoofRoute();
+                    }
+                    return;
+                }
+                roofPhase = RoofPhase.STEP_OUTSIDE;
+                roofTimerTicks = 0;
+            }
+            case STEP_OUTSIDE -> {
+                double dx = outsideHug.x - bot.getX();
+                double dz = outsideHug.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.35 * 0.35) {
+                    steering.holdStill();
+                    roofPhase = roofAmbushOnly ? RoofPhase.AMBUSH_LEDGE : RoofPhase.SLIDE_TO_LADDER;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                steering.walkPreciselyTo(outsideHug, 0.7f);
+            }
+            case SLIDE_TO_LADDER -> {
+                double dx = ladderHug.x - bot.getX();
+                double dz = ladderHug.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.40 * 0.40) {
+                    roofPhase = RoofPhase.CLIMB_LADDER;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                steering.walkPreciselyTo(ladderHug, 0.6f);
+            }
+            case CLIMB_LADDER -> {
+                if (bot.getY() >= roofRoute.roofTargetY() - 0.35) {
+                    roofPhase = RoofPhase.STEP_ONTO_ROOF;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                steering.climbLadder(d);
+            }
+            case STEP_ONTO_ROOF -> {
+                Vec3d roofTarget = roofRoute.roofStand().toCenterPos();
+                double dx = roofTarget.x - bot.getX();
+                double dz = roofTarget.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.85 * 0.85) {
+                    steering.stop();
+                    LOGGER.info("[wathebots] {} REACHED ROOF at {}", name, bot.getBlockPos());
+                    abortRoofRoute();
+                    // Hold position calmly on the roof instead of bolting straight off the edge
+                    activityGoal = ActivityGoal.LINGER;
+                    goalTimerTicks = 160;
+                    pauseTicks = 80;
+                    return;
+                }
+                steering.walkPreciselyTo(roofTarget, 0.75f);
+            }
+            case AMBUSH_LEDGE -> {
+                steering.holdStill();
+                steering.face(doorCenter);
+                // If an enemy investigates the open door within 3.2b, attack!
+                if (role != null && role.canUseKiller()) {
+                    for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+                        if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                        if (GameWorldComponent.KEY.get(bot.getServerWorld()).getAllKillerTeamPlayers().contains(other.getUuid())) continue;
+                        if (other.squaredDistanceTo(bot) <= 3.2 * 3.2 && bot.canSee(other)) {
+                            if (redero.wathebots.game.WatheActions.tryStab(bot, other)
+                                    || redero.wathebots.game.WatheActions.tryShoot(bot, other)) {
+                                abortRoofRoute();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            case NONE -> {}
+        }
+    }
+
     /** Debug/command hook: force this bot to path immediately to {@code goal}. */
     public void forceGoto(Vec3d goal, boolean allowRoof) {
         if (bot.hasVehicle()) bot.stopRiding();
@@ -893,6 +1106,45 @@ public class BotController {
     }
 
     private void tickAmbientLook() {
+        // When idle/seated near another player, turn head toward them and occasionally make small talk!
+        if (age >= nextSocialTalkTick) {
+            for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+                if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                if (other.squaredDistanceTo(bot) > 6.5 * 6.5) continue;
+                if (!BotMemory.isInFieldOfView(bot, other.getEyePos())) continue;
+                if (!bot.canSee(other)) continue;
+                steering.face(other.getEyePos());
+                if (random.nextFloat() < 0.35f + personality.socialness * 0.45f) {
+                    if (!memory.isSuspectedKiller(other.getUuid(), bot.getServerWorld().getTime())
+                            && random.nextFloat() < 0.45f) {
+                        steering.triggerHeadNod();
+                    }
+                    String otherName = other.getName().getString();
+                    String detail = seated ? "chatting while seated" : "small talk";
+                    memory.addClue("SMALL_TALK", otherName, detail, bot.getServerWorld().getTime(), 0.5f);
+                    redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
+                            new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                                    UUID.randomUUID().toString(),
+                                    bot.getUuidAsString(),
+                                    name,
+                                    "casual",
+                                    "SMALL_TALK",
+                                    otherName,
+                                    detail,
+                                    0.5f));
+                    if (BotConfig.get().debugClues) {
+                        net.minecraft.text.Text line = net.minecraft.text.Text.literal(
+                                "[talk] " + name + " -> " + otherName + " (" + detail + ")");
+                        for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
+                            if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
+                        }
+                    }
+                }
+                nextSocialTalkTick = age + 120 + random.nextInt(140);
+                return;
+            }
+            nextSocialTalkTick = age + 40;
+        }
         if (age >= nextIdleLookTick) {
             float yaw = bot.getYaw() + (random.nextFloat() - 0.5f) * 80.0f;
             float pitch = (random.nextFloat() - 0.5f) * 18.0f;

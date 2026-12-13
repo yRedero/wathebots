@@ -41,6 +41,8 @@ public class BotMemory {
     private final Map<UUID, Suspicion> seenKillers = new HashMap<>();
     /** Reporter credibility in [0.1, 1.0]: drops if caught lying or holding a knife. */
     private final Map<UUID, Float> credibility = new HashMap<>();
+    /** Personal trust in [0.0, 1.0]: governs who a bot is willing to confide reports to. */
+    private final Map<UUID, Float> trust = new HashMap<>();
     /** Tracks how many recent clean (no-knife) sightings we have of each player. */
     private final Map<UUID, Integer> cleanSightings = new HashMap<>();
     /** Car X-segment (~24 blocks) -> last tick visited (for process-of-elimination sweeps). */
@@ -56,6 +58,7 @@ public class BotMemory {
         sightings.clear();
         seenKillers.clear();
         credibility.clear();
+        trust.clear();
         cleanSightings.clear();
         visitedSegments.clear();
         clues.clear();
@@ -159,6 +162,21 @@ public class BotMemory {
                     reason,
                     Math.max(untilTick, existing == null ? 0L : existing.untilTick)));
         }
+        adjustTrust(playerId, -0.30f * confidence);
+    }
+
+    public float getTrust(UUID playerId) {
+        return trust.getOrDefault(playerId, 0.5f);
+    }
+
+    public void adjustTrust(UUID playerId, float delta) {
+        float next = Math.max(0.0f, Math.min(1.0f, getTrust(playerId) + delta));
+        trust.put(playerId, next);
+    }
+
+    /** True if the bot is comfortable confiding a witness report to {@code playerId}. */
+    public boolean canConfideIn(UUID playerId, long now) {
+        return !isSuspectedKiller(playerId, now) && getTrust(playerId) >= 0.38f;
     }
 
     public Optional<ServerPlayerEntity> nearestPlayerTo(ServerPlayerEntity observer, Vec3d pos, double radius) {
@@ -267,9 +285,11 @@ public class BotMemory {
                 reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
                 addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.7f);
+                adjustTrust(other.getUuid(), -0.65f);
                 cleanSightings.remove(other.getUuid());
             } else {
                 cleanSightings.merge(other.getUuid(), 1, Integer::sum);
+                if (getTrust(other.getUuid()) < 0.80f) adjustTrust(other.getUuid(), 0.02f);
             }
         }
 

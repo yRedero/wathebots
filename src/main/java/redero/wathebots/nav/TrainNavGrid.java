@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -73,7 +74,20 @@ public final class TrainNavGrid {
     private final int sx, sy, sz;
     private final byte[] cells;
     private final boolean[] sampledCols; // sx*sz, raster over (x, z)
+    /** Verified exterior route from vestibule door → outside platform → ladder → roof. */
+    public record RoofRoute(
+            BlockPos insideStand,
+            BlockPos doorPos,
+            BlockPos outsideStand,
+            BlockPos ladderBase,
+            Direction towardWall,
+            BlockPos roofStand,
+            int roofTargetY
+    ) {}
+
     private final Map<Integer, String> doorKeys = new ConcurrentHashMap<>();
+    /** Base positions of vertical ladders discovered during sampling (for roof climbs). */
+    private final Set<BlockPos> ladderBases = ConcurrentHashMap.newKeySet();
     /** Connected component id per cell (0 = unassigned/blocked, >0 = reachable island). */
     private volatile int[] components;
     private volatile int componentCount;
@@ -327,6 +341,83 @@ public final class TrainNavGrid {
      * as {@code from} (via ladders/stairs). Falls back to the nearest exterior vestibule
      * door ({@code z=-539/-533} style side door) when no roof path is open yet.
      */
+    /**
+     * Find the nearest complete exterior route (inside door → outside platform →
+     * stainless-steel ladder → roof) reachable from {@code from}.
+     */
+    public RoofRoute findNearestRoofRoute(ServerWorld world, BlockPos from) {
+        BlockPos start = nearestWalkable(from, 3);
+        int myComp = start != null ? componentAt(start) : 0;
+
+        RoofRoute best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (BlockPos ladder : ladderBases) {
+            Direction towardWall = null;
+            for (Direction d : Direction.Type.HORIZONTAL) {
+                BlockPos behind = ladder.offset(d);
+                if (!world.getBlockState(behind).getCollisionShape(world, behind).isEmpty()) {
+                    towardWall = d;
+                    break;
+                }
+            }
+            if (towardWall == null) continue;
+
+            BlockPos doorPos = null;
+            Direction left = towardWall.rotateYCounterclockwise();
+            Direction right = towardWall.rotateYClockwise();
+            for (Direction side : new Direction[]{left, right}) {
+                BlockPos candidate = ladder.offset(side).offset(towardWall);
+                if (isDoor(candidate.getX(), candidate.getY(), candidate.getZ())) {
+                    doorPos = candidate;
+                    break;
+                }
+            }
+            if (doorPos == null) continue;
+
+            BlockPos outsideStand = doorPos.offset(towardWall.getOpposite());
+            BlockPos insideStand = doorPos.offset(towardWall);
+
+            if (myComp != 0 && components != null) {
+                int doorComp = componentAt(doorPos);
+                int inComp = componentAt(insideStand);
+                if (doorComp != myComp && inComp != myComp) continue;
+            }
+
+            int topY = ladder.getY();
+            while (topY < minY + sy - 1
+                    && world.getBlockState(new BlockPos(ladder.getX(), topY + 1, ladder.getZ())).getBlock() instanceof net.minecraft.block.LadderBlock) {
+                topY++;
+            }
+            int roofTargetY = topY + 2;
+            BlockPos roofStand = null;
+            for (int inward = 1; inward <= 3; inward++) {
+                for (int dy : new int[]{0, 1, -1}) {
+                    BlockPos p = new BlockPos(ladder.getX(), roofTargetY + dy, ladder.getZ()).offset(towardWall, inward);
+                    if (contains(p.getX(), p.getY(), p.getZ()) && isWalkable(p.getX(), p.getY(), p.getZ())) {
+                        roofStand = p;
+                        roofTargetY = p.getY();
+                        break;
+                    }
+                }
+                if (roofStand != null) break;
+            }
+            if (roofStand == null) {
+                roofStand = new BlockPos(ladder.getX(), topY + 2, ladder.getZ()).offset(towardWall, 2);
+            }
+
+            double dSq = doorPos.getSquaredDistance(from);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = new RoofRoute(insideStand, doorPos, outsideStand, ladder, towardWall, roofStand, roofTargetY);
+            }
+        }
+        return best;
+    }
+
+    public List<BlockPos> ladderBases() {
+        return List.copyOf(ladderBases);
+    }
+
     public BlockPos nearestRoofFrom(BlockPos from) {
         BlockPos start = nearestWalkable(from, 3);
         int myComp = start != null ? componentAt(start) : 0;
@@ -363,6 +454,13 @@ public final class TrainNavGrid {
             BlockPos feet = new BlockPos(x, y, z);
             BlockState state = world.getBlockState(feet);
             int idx = index(x, y, z);
+
+            if (state.getBlock() instanceof net.minecraft.block.LadderBlock) {
+                BlockState below = world.getBlockState(feet.down());
+                if (!(below.getBlock() instanceof net.minecraft.block.LadderBlock)) {
+                    ladderBases.add(feet.toImmutable());
+                }
+            }
 
             if (state.getBlock() instanceof DoorPartBlock) {
                 cells[idx] |= F_DOOR;

@@ -166,6 +166,51 @@ public class Steering {
         applySmoothLook(ALERT_TURN_SPEED);
     }
 
+    /**
+     * Precision walk directly toward {@code point} WITHOUT obstacle-feeler deflection
+     * or gait weave (used on the narrow outside bar/ledge and doorway threshold).
+     */
+    public void walkPreciselyTo(Vec3d point, float forwardScale) {
+        double dx = point.x - bot.getX();
+        double dz = point.z - bot.getZ();
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+        if (horiz < 0.04) {
+            actionPack.setForward(0.0f);
+            actionPack.setStrafing(0.0f);
+            actionPack.setSprinting(false);
+            return;
+        }
+        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        actionPack.look(yaw, 0.0f);
+        actionPack.setSprinting(false);
+        actionPack.setStrafing(0.0f);
+        actionPack.setForward(MathHelper.clamp(forwardScale, 0.25f, 1.0f));
+    }
+
+    /**
+     * Push straight into a ladder facing {@code towardWall} to climb smoothly up onto the roof.
+     */
+    public void climbLadder(net.minecraft.util.math.Direction towardWall) {
+        float yaw = switch (towardWall) {
+            case SOUTH -> 0.0f;
+            case WEST -> 90.0f;
+            case NORTH -> 180.0f;
+            case EAST -> -90.0f;
+            default -> bot.getYaw();
+        };
+        actionPack.look(yaw, -15.0f);
+        actionPack.setSprinting(false);
+        actionPack.setStrafing(0.0f);
+        actionPack.setForward(1.0f);
+        actionPack.setSneaking(false);
+    }
+
+    public void holdStill() {
+        actionPack.setForward(0.0f);
+        actionPack.setStrafing(0.0f);
+        actionPack.setSprinting(false);
+    }
+
     /** Briefly crouch-tap 2–3 times as a friendly non-verbal "peace sign" greeting. */
     public void triggerPeaceSign() {
         if (peaceSignTicks <= 0) {
@@ -573,12 +618,14 @@ public class Steering {
                 world.getBlockState(head).getCollisionShape(world, head))) {
             return true;
         }
-        // Ledge guard: prevent walking off the open outside carriage edge into the void
+        // Ledge guard: prevent walking off the open outside carriage OR train roof edge into the void
         BlockPos below = feet.down();
-        BlockPos below2 = below.down();
         boolean hasFloor = !feetState.getCollisionShape(world, feet).isEmpty()
-                || !world.getBlockState(below).getCollisionShape(world, below).isEmpty()
-                || !world.getBlockState(below2).getCollisionShape(world, below2).isEmpty();
+                || !world.getBlockState(below).getCollisionShape(world, below).isEmpty();
+        if (!hasFloor && bot.getY() < 125.0) {
+            BlockPos below2 = below.down();
+            hasFloor = !world.getBlockState(below2).getCollisionShape(world, below2).isEmpty();
+        }
         return !hasFloor;
     }
 

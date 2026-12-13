@@ -29,6 +29,39 @@ public final class BotReportBus {
         lastReportTick.clear();
     }
 
+    /**
+     * Public panic scream (e.g. fleeing from a visible knife holder). Unlike a quiet
+     * report, a scream alerts everyone within earshot regardless of trust.
+     */
+    public static void emitScream(BotController victim, UUID attackerId, String attackerName, String screamText) {
+        MinecraftServer server = victim.bot.getServer();
+        if (server == null) return;
+        long now = victim.bot.getServerWorld().getTime();
+        Long prev = lastReportTick.get(victim.bot.getUuid());
+        if (prev != null && now - prev < REPORT_COOLDOWN_TICKS) return;
+        lastReportTick.put(victim.bot.getUuid(), now);
+
+        victim.memory.addClue("SCREAM", attackerName, screamText, now, 0.90f);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        victim.bot.getUuidAsString(),
+                        victim.name,
+                        "scream",
+                        "SCREAM",
+                        attackerName,
+                        screamText,
+                        0.90f));
+        BotRegistry.broadcastNoise(victim.bot.getServerWorld(), victim.bot.getPos(), 34.0,
+                victim.bot.getUuid(), "scream", 1.0f);
+        if (BotConfig.get().debugClues) {
+            Text dbg = Text.literal("[scream] " + victim.name + ": " + screamText);
+            for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(dbg, false);
+            }
+        }
+    }
+
     public static void reportSighting(
             BotController reporter,
             UUID suspectId,
@@ -48,6 +81,28 @@ public final class BotReportBus {
 
         LOGGER.info("[wathebots] report by {} -> {} ({}): {}",
                 reporter.name, suspectName, fabricated ? "FRAME" : "witness", chatMessage);
+
+        // Only confide a quiet witness report if at least one trusted non-suspect listener is nearby
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return;
+        double hearSq = HEAR_RANGE * HEAR_RANGE;
+        boolean anyTrustedListener = false;
+        for (BotController listener : registry.all()) {
+            if (listener == reporter) continue;
+            if (!listener.bot.isAlive() || listener.bot.isSpectator()) continue;
+            if (listener.bot.getWorld() != reporter.bot.getWorld()) continue;
+            if (listener.bot.squaredDistanceTo(reporter.bot) > hearSq) continue;
+            // Never report someone TO that exact same suspect!
+            if (listener.bot.getUuid().equals(suspectId)) continue;
+            if (!reporter.memory.canConfideIn(listener.bot.getUuid(), now)) continue;
+            anyTrustedListener = true;
+            break;
+        }
+        // Only suppress non-fabricated quiet reports when nobody trusted is around (avoid telling the killer alone!)
+        if (!fabricated && !anyTrustedListener) {
+            LOGGER.debug("[wathebots] {} held back report about {} (no trusted listener nearby)", reporter.name, suspectName);
+            return;
+        }
 
         // Always record as a structured Clue for future SpeechIntent/LLM/TTS
         String clueType = fabricated ? "FRAME" : "REPORT";
@@ -74,21 +129,21 @@ public final class BotReportBus {
         if (BotConfig.get().enableChatReports) {
             Text line = Text.literal("<" + reporter.name + "> " + chatMessage);
             for (ServerPlayerEntity listener : server.getPlayerManager().getPlayerList()) {
+                // Don't directly whisper the suspect that we spotted them
+                if (listener.getUuid().equals(suspectId)) continue;
                 listener.sendMessage(line, false);
             }
         }
 
-        // Propagate suspicion into other alive bots within earshot (with a sway/trust roll)
-        BotRegistry registry = BotRegistry.get();
-        if (registry == null) return;
-        double hearSq = HEAR_RANGE * HEAR_RANGE;
+        // Propagate suspicion into other alive trusted bots within earshot (with a sway/trust roll)
         for (BotController listener : registry.all()) {
             if (listener == reporter) continue;
             if (!listener.bot.isAlive() || listener.bot.isSpectator()) continue;
             if (listener.bot.getWorld() != reporter.bot.getWorld()) continue;
             if (listener.bot.squaredDistanceTo(reporter.bot) > hearSq) continue;
-            // Never make a bot suspect itself from gossip
+            // Never make a bot suspect itself or confide directly to the suspect
             if (listener.bot.getUuid().equals(suspectId)) continue;
+            if (!reporter.memory.canConfideIn(listener.bot.getUuid(), now)) continue;
 
             float reporterCred = listener.memory.getCredibility(reporter.bot.getUuid());
             // Having several recent clean sightings of someone makes listeners harder to sway against them

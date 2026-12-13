@@ -54,6 +54,12 @@ public class InnocentBehavior implements RoleBehavior {
             bodyLookTicks = 0;
             socialPauseTicks = 0;
 
+            // Panic scream when fleeing from a knife holder (no quiet confiding to the killer!)
+            BotReportBus.emitScream(
+                    ctx,
+                    killer.getUuid(),
+                    killer.getName().getString(),
+                    "HELP! " + killer.getName().getString() + " has a knife!");
             BotReportBus.reportSighting(
                     ctx,
                     killer.getUuid(),

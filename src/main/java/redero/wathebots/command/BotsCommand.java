@@ -71,7 +71,9 @@ public final class BotsCommand {
                                                                 .executes(ctx -> gotoCmd(ctx, true))))))))
                 .then(literal("roof")
                         .then(CommandManager.argument("name", StringArgumentType.word())
-                                .executes(BotsCommand::roofCmd)))
+                                .executes(ctx -> roofCmd(ctx, false))
+                                .then(literal("ambush")
+                                        .executes(ctx -> roofCmd(ctx, true)))))
                 .then(literal("debugclues")
                         .executes(ctx -> debugCluesCmd(ctx, null))
                         .then(literal("on").executes(ctx -> debugCluesCmd(ctx, true)))
@@ -209,7 +211,7 @@ public final class BotsCommand {
         return 1;
     }
 
-    private static int roofCmd(CommandContext<ServerCommandSource> context) {
+    private static int roofCmd(CommandContext<ServerCommandSource> context, boolean ambush) {
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return noRegistry(context);
         String name = StringArgumentType.getString(context, "name");
@@ -223,14 +225,16 @@ public final class BotsCommand {
             context.getSource().sendError(Text.literal("Nav grid not ready yet (start a round first)."));
             return 0;
         }
-        BlockPos roof = grid.nearestRoofFrom(controller.bot.getBlockPos());
-        if (roof == null) {
-            context.getSource().sendError(Text.literal("No roof cells found in nav grid."));
+        if (!controller.commandClimbRoof(true, ambush)) {
+            context.getSource().sendError(Text.literal(
+                    "No reachable door+ladder roof route found (ladders=" + grid.ladderBases().size() + ")."));
             return 0;
         }
-        controller.forceGoto(new net.minecraft.util.math.Vec3d(roof.getX() + 0.5, roof.getY(), roof.getZ() + 0.5), true);
+        TrainNavGrid.RoofRoute r = controller.activeRoofRoute();
         context.getSource().sendFeedback(() -> Text.literal(
-                controller.name + " heading to roof at (" + roof.getX() + ", " + roof.getY() + ", " + roof.getZ() + ")"), false);
+                controller.name + (ambush ? " ambushing outside door " : " climbing roof via door ")
+                        + r.doorPos().toShortString() + " -> ladder " + r.ladderBase().toShortString()
+                        + " -> roof " + r.roofStand().toShortString()), false);
         return 1;
     }
 

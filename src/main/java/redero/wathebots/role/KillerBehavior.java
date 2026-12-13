@@ -94,6 +94,11 @@ public class KillerBehavior implements RoleBehavior {
             lateRound = remaining > 0 && remaining < 20 * 120; // under 2 minutes left
         } catch (Exception ignored) {}
 
+        // Capitalize immediately when ANY killer activates a blackout!
+        if (blackout && cooldownWalkAwayTicks > 20) {
+            cooldownWalkAwayTicks = Math.min(cooldownWalkAwayTicks, 20);
+        }
+
         // Active evidence cleanup: if carrying a BODY_BAG and a corpse is nearby with 0 witnesses, bag it
         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.BODY_BAG)) && ctx.canUseRoof()) {
             var bodies = bot.getServerWorld().getEntitiesByClass(
@@ -115,16 +120,18 @@ public class KillerBehavior implements RoleBehavior {
             }
         }
 
-        // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door, jam it open
+        // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door,
+        // jam it open and occasionally wait on the outside bar to ambush investigators!
         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)
                 && ctx.canUseRoof()) {
             var grid = redero.wathebots.nav.NavGridManager.get();
             if (grid != null && grid.isComplete()) {
-                var door = grid.nearestRoofFrom(bot.getBlockPos());
-                if (door != null && grid.isDoor(door.getX(), door.getY(), door.getZ())
-                        && bot.squaredDistanceTo(door.toCenterPos()) <= 3.0 * 3.0) {
-                    if (WatheActions.tryCrowbarDoor(bot, door)) {
+                var route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
+                if (route != null && bot.squaredDistanceTo(route.doorPos().toCenterPos()) <= 3.5 * 3.5) {
+                    if (ctx.random.nextFloat() < 0.65f) {
+                        if (ctx.commandClimbRoof(false, true)) return; // outside bar ambush
+                    } else if (WatheActions.tryCrowbarDoor(bot, route.doorPos())) {
                         holsterDelayTicks = 6;
                         return;
                     }
@@ -364,6 +371,15 @@ public class KillerBehavior implements RoleBehavior {
                 if (other.distanceTo(candidate) < WITNESS_RANGE) nearby++;
             }
             double score = dist + nearby * 18.0;
+            // Teammate opportunity: prioritize a civilian currently near a killer teammate (double-team!)
+            for (UUID mateId : teammates) {
+                ServerPlayerEntity mate = world.getServer().getPlayerManager().getPlayer(mateId);
+                if (mate != null && mate.isAlive() && !mate.isSpectator()
+                        && mate.squaredDistanceTo(candidate) <= 6.5 * 6.5) {
+                    score -= 14.0;
+                    break;
+                }
+            }
             // Killer instinct: prioritize targets with low mood (easier to isolate/gaslight!)
             try {
                 float mood = dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(candidate).getMood();
