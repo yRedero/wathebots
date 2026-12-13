@@ -49,6 +49,17 @@ public final class BotReportBus {
         LOGGER.info("[wathebots] report by {} -> {} ({}): {}",
                 reporter.name, suspectName, fabricated ? "FRAME" : "witness", chatMessage);
 
+        // Always record as a structured Clue for future SpeechIntent/LLM/TTS
+        reporter.memory.addClue(fabricated ? "FRAME" : "REPORT", suspectName, chatMessage, now, baseConfidence);
+
+        if (BotConfig.get().debugClues) {
+            Text dbg = Text.literal("[clue] " + reporter.name + " -> " + suspectName
+                    + (fabricated ? " (FRAME): " : ": ") + chatMessage);
+            for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(dbg, false);
+            }
+        }
+
         if (BotConfig.get().enableChatReports) {
             Text line = Text.literal("<" + reporter.name + "> " + chatMessage);
             for (ServerPlayerEntity listener : server.getPlayerManager().getPlayerList()) {
@@ -78,7 +89,35 @@ public final class BotReportBus {
             if (trust > 0.0f && listener.random.nextFloat() < Math.min(0.95f, trust)) {
                 listener.memory.reportSuspicion(
                         suspectId, fabricated ? "rumor" : "report", trust, now + GOSSIP_SUSPECT_TTL_TICKS);
+                listener.memory.addClue(fabricated ? "RUMOR" : "HEARD_REPORT", suspectName, reporter.name, now, trust);
+                // Killer instinct gaslighting: if accused while the accuser has low mood, claim they're hallucinating!
             }
+        }
+
+        // If the accused is a killer bot and the accuser has low mood (hallucinating), killer deflects!
+        BotController accusedBot = registry.byName(suspectName);
+        if (accusedBot != null && accusedBot.role != null && accusedBot.role.canUseKiller() && accusedBot != reporter) {
+            try {
+                if (dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(reporter.bot).isLowerThanMid()) {
+                    accusedBot.memory.addClue("GASLIGHT_DEFENSE", reporter.name,
+                            "low_mood_accuser", now, 0.7f);
+                    if (BotConfig.get().debugClues) {
+                        Text dbg = Text.literal("[clue] " + accusedBot.name + " (instinct): "
+                                + reporter.name + " has low mood -> argue they're hallucinating!");
+                        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                            if (p.hasPermissionLevel(2)) p.sendMessage(dbg, false);
+                        }
+                    }
+                    // Lower reporter's credibility in nearby gullible listeners
+                    for (BotController listener : registry.all()) {
+                        if (listener == accusedBot || listener == reporter) continue;
+                        if (listener.bot.squaredDistanceTo(accusedBot.bot) <= HEAR_RANGE * HEAR_RANGE
+                                && listener.random.nextFloat() < (0.45f * (1.0f - listener.personality.steadiness * 0.4f))) {
+                            listener.memory.penalizeCredibility(reporter.bot.getUuid(), 0.25f);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
         }
     }
 }

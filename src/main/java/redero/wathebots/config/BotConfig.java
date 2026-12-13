@@ -50,6 +50,8 @@ public class BotConfig {
     public int brainTickInterval = 5;
     /** broadcast witness reports / false accusations in chat (off by default: chat is disabled in WATHE rounds) */
     public boolean enableChatReports = false;
+    /** debug: show structured clues & shared talking points to op players */
+    public boolean debugClues = false;
     /** automatically move bots back into readyArea after a round ends */
     public boolean autoReboardLobby = true;
 

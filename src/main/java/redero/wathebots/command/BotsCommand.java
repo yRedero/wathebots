@@ -72,6 +72,10 @@ public final class BotsCommand {
                 .then(literal("roof")
                         .then(CommandManager.argument("name", StringArgumentType.word())
                                 .executes(BotsCommand::roofCmd)))
+                .then(literal("debugclues")
+                        .executes(ctx -> debugCluesCmd(ctx, null))
+                        .then(literal("on").executes(ctx -> debugCluesCmd(ctx, true)))
+                        .then(literal("off").executes(ctx -> debugCluesCmd(ctx, false))))
                 .then(literal("nav")
                         .executes(BotsCommand::navStats)
                         .then(literal("rebuild").executes(BotsCommand::navRebuild))
@@ -227,6 +231,14 @@ public final class BotsCommand {
         controller.forceGoto(new net.minecraft.util.math.Vec3d(roof.getX() + 0.5, roof.getY(), roof.getZ() + 0.5), true);
         context.getSource().sendFeedback(() -> Text.literal(
                 controller.name + " heading to roof at (" + roof.getX() + ", " + roof.getY() + ", " + roof.getZ() + ")"), false);
+        return 1;
+    }
+
+    private static int debugCluesCmd(CommandContext<ServerCommandSource> context, Boolean value) {
+        BotConfig cfg = BotConfig.get();
+        cfg.debugClues = value != null ? value : !cfg.debugClues;
+        BotConfig.save();
+        context.getSource().sendFeedback(() -> Text.literal("debugClues = " + cfg.debugClues), false);
         return 1;
     }
 

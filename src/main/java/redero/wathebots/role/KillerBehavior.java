@@ -306,6 +306,11 @@ public class KillerBehavior implements RoleBehavior {
                 if (other.distanceTo(candidate) < WITNESS_RANGE) nearby++;
             }
             double score = dist + nearby * 18.0;
+            // Killer instinct: prioritize targets with low mood (easier to isolate/gaslight!)
+            try {
+                float mood = dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(candidate).getMood();
+                if (mood < 0.55f) score -= 10.0;
+            } catch (Exception ignored) {}
             if (score < bestScore) {
                 bestScore = score;
                 best = candidate;
