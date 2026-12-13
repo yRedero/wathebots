@@ -62,6 +62,7 @@ public class KillerBehavior implements RoleBehavior {
     @Override
     public void tick(BotController ctx) {
         ServerPlayerEntity bot = ctx.bot;
+        ctx.memory.recordVisitedX(bot.getBlockX(), bot.getServerWorld().getTime());
 
         // Periodic killer economy & item decision making
         if (--rebuyCheckTicks <= 0) {
@@ -94,6 +95,24 @@ public class KillerBehavior implements RoleBehavior {
         ServerPlayerEntity target = resolveTarget(bot);
         if (target == null) {
             holsterKnife(bot);
+            // Process-of-elimination sweep: head toward the least-recently-visited car segment
+            if (!ctx.steering.hasTarget()) {
+                var grid = redero.wathebots.nav.NavGridManager.get();
+                if (grid != null && grid.isComplete()) {
+                    var stats = grid.stats();
+                    var unvisitedX = ctx.memory.leastVisitedCarX(
+                            stats.minX() + 10, stats.minX() + stats.sx() - 10, bot.getServerWorld().getTime());
+                    if (unvisitedX.isPresent()) {
+                        var spot = grid.nearestWalkable(
+                                new net.minecraft.util.math.BlockPos(unvisitedX.get(), bot.getBlockY(), bot.getBlockZ()), 6);
+                        if (spot != null && grid.componentAt(spot) == grid.componentAt(grid.nearestWalkable(bot.getBlockPos(), 3))) {
+                            ctx.moveTo(spot.toCenterPos(), false);
+                            ctx.steering.tick();
+                            return;
+                        }
+                    }
+                }
+            }
             ctx.tickWander(false);
             return;
         }

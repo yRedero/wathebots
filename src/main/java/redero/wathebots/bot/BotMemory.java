@@ -2,6 +2,7 @@ package redero.wathebots.bot;
 
 import dev.doctor4t.wathe.cca.PlayerMoodComponent;
 import dev.doctor4t.wathe.entity.PlayerBodyEntity;
+import dev.doctor4t.wathe.game.GameConstants;
 import dev.doctor4t.wathe.index.WatheItems;
 import dev.doctor4t.wathe.index.tag.WatheItemTags;
 import net.minecraft.item.ItemStack;
@@ -36,6 +37,8 @@ public class BotMemory {
     private final Map<UUID, Float> credibility = new HashMap<>();
     /** Tracks how many recent clean (no-knife) sightings we have of each player. */
     private final Map<UUID, Integer> cleanSightings = new HashMap<>();
+    /** Car X-segment (~24 blocks) -> last tick visited (for process-of-elimination sweeps). */
+    private final Map<Integer, Long> visitedSegments = new HashMap<>();
     private final Set<UUID> investigatedBodies = new HashSet<>();
     private PlayerBodyEntity nearestUnseenBody;
 
@@ -44,8 +47,50 @@ public class BotMemory {
         seenKillers.clear();
         credibility.clear();
         cleanSightings.clear();
+        visitedSegments.clear();
         investigatedBodies.clear();
         nearestUnseenBody = null;
+    }
+
+    /** True once a corpse has decomposed into a skeleton ("I'm late to this kill"). */
+    public static boolean isBodySkeleton(PlayerBodyEntity body) {
+        return body.age >= GameConstants.TIME_TO_DECOMPOSITION;
+    }
+
+    /** Return players sighted near {@code pos} within the last {@code maxAgeTicks} (exit retracing). */
+    public List<Sighting> playersRecentlyNear(Vec3d pos, double radius, long now, long maxAgeTicks) {
+        double rSq = radius * radius;
+        List<Sighting> result = new ArrayList<>();
+        for (Sighting s : sightings.values()) {
+            if (now - s.tick <= maxAgeTicks && s.pos.squaredDistanceTo(pos) <= rSq) {
+                result.add(s);
+            }
+        }
+        return result;
+    }
+
+    /** Mark the ~24-block train car segment containing {@code blockX} as recently visited. */
+    public void recordVisitedX(int blockX, long now) {
+        visitedSegments.put(Math.floorDiv(blockX, 24), now);
+    }
+
+    /** Suggest an X coordinate in the least-recently-visited car segment within {@code [minX, maxX]}. */
+    public Optional<Integer> leastVisitedCarX(int minX, int maxX, long now) {
+        int segMin = Math.floorDiv(minX, 24);
+        int segMax = Math.floorDiv(maxX, 24);
+        if (segMax <= segMin) return Optional.empty();
+        int bestSeg = segMin;
+        long oldest = Long.MAX_VALUE;
+        for (int seg = segMin; seg <= segMax; seg++) {
+            long last = visitedSegments.getOrDefault(seg, -1L);
+            if (last < oldest) {
+                oldest = last;
+                bestSeg = seg;
+            }
+        }
+        // Only redirect if that segment hasn't been visited in at least 20 seconds
+        if (oldest != -1L && now - oldest < 20L * 20L) return Optional.empty();
+        return Optional.of(bestSeg * 24 + 12);
     }
 
     public void markBodyInvestigated(UUID bodyId) {

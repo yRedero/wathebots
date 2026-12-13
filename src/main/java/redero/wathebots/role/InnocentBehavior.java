@@ -77,16 +77,19 @@ public class InnocentBehavior implements RoleBehavior {
                 ctx.steering.lookAtIdle(bot.getYaw(), 35.0f);
                 bodyLookTicks--;
                 if (bodyLookTicks == 0) {
+                    boolean skeleton = redero.wathebots.bot.BotMemory.isBodySkeleton(inspectingBody);
+                    long now = bot.getServerWorld().getTime();
                     // Notice anyone lingering near the body (potential false accusation!)
                     Optional<ServerPlayerEntity> nearby = ctx.memory.nearestPlayerTo(
-                            bot, inspectingBody.getPos(), 7.5);
+                            bot, inspectingBody.getPos(), skeleton ? 4.5 : 7.5);
                     if (nearby.isPresent()) {
                         ServerPlayerEntity suspect = nearby.get();
                         float conf = p.quirk == BotPersonality.Quirk.PARANOID ? 0.65f : 0.42f;
+                        if (skeleton) conf *= 0.6f; // late discovery → less sure the person there did it
                         ctx.memory.reportSuspicion(
-                                suspect.getUuid(), "near_body", conf,
-                                bot.getServerWorld().getTime() + 20L * 30L);
-                        if (ctx.random.nextFloat() < 0.7f) {
+                                suspect.getUuid(), skeleton ? "near_old_body" : "near_body", conf,
+                                now + 20L * 30L);
+                        if (!skeleton && ctx.random.nextFloat() < 0.7f) {
                             BotReportBus.reportSighting(
                                     ctx,
                                     suspect.getUuid(),
@@ -94,6 +97,16 @@ public class InnocentBehavior implements RoleBehavior {
                                     "Found a body and " + suspect.getName().getString() + " was right there!",
                                     conf,
                                     false);
+                        }
+                    }
+                    // Fresh unreported body: retrace who was recently seen leaving this area!
+                    if (!skeleton) {
+                        for (var s : ctx.memory.playersRecentlyNear(inspectingBody.getPos(), 13.0, now, 20L * 14L)) {
+                            if (nearby.isPresent() && nearby.get().getUuid().equals(s.playerId())) continue;
+                            float retraceConf = (p.quirk == BotPersonality.Quirk.PARANOID ? 0.62f : 0.48f)
+                                    * (0.7f + p.curiosity * 0.3f);
+                            ctx.memory.reportSuspicion(
+                                    s.playerId(), "left_crime_scene", retraceConf, now + 20L * 35L);
                         }
                     }
                     ctx.memory.markBodyInvestigated(inspectingBody.getUuid());
