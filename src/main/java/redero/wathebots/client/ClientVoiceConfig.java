@@ -20,8 +20,8 @@ public class ClientVoiceConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static ClientVoiceConfig instance;
 
-    // --- Distributed LLM Worker (optional, opt-in) ---
-    public boolean enableLlmWorker = false;
+    // --- Distributed LLM Worker (enabled by default; auto-checked for reachability!) ---
+    public boolean enableLlmWorker = true;
     public String llmEndpoint = "http://localhost:11434/v1/chat/completions";
     public String llmModel = "qwen2.5:1.5b";
     public String llmApiKey = "";
@@ -35,8 +35,8 @@ public class ClientVoiceConfig {
     public List<String> ttsVoices = List.of("af_heart", "am_michael", "bf_emma", "bm_george");
     public float ttsVolume = 0.9f;
 
-    // --- Local STT (optional, per-client) ---
-    public boolean enableStt = false;
+    // --- Local STT (enabled by default; gracefully ignored if port 8178 is offline) ---
+    public boolean enableStt = true;
     public String sttEndpoint = "http://localhost:8178/inference";
     /** Uses Simple Voice Chat mic stream when available, with standalone TargetDataLine fallback. */
     public boolean sttUseVoiceChat = true;

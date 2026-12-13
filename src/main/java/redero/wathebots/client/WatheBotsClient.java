@@ -5,6 +5,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.MutableText;
@@ -15,10 +16,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redero.wathebots.net.SpeechPayloads;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.util.concurrent.CompletableFuture;
+
 /**
  * Optional client-side entrypoint for Wathe Bots (P4b full voice loop):
  * <ul>
- *   <li>Advertises local LLM/TTS capability on server join.</li>
+ *   <li>Hot-reloads {@code wathebots-client.json} on world join and auto-probes local Ollama
+ *       every 10s so starting voice services mid-game works automatically with zero restart!</li>
  *   <li>Runs {@link ClientLlmWorker} off-thread when assigned an {@link SpeechPayloads.LlmJobPayload}.</li>
  *   <li>Plays finalized {@link SpeechPayloads.BotUtterancePayload} via 3D {@link SpatialAudioEngine}
  *       (Sound Physics Remastered compatible) and optional local subtitles.</li>
@@ -29,9 +36,13 @@ public class WatheBotsClient implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-client");
     private static KeyBinding pttKey;
     private static boolean wasPttDown;
+    private static int probeTicker;
+    private static Boolean lastAdvertisedLlm;
+    private static Boolean lastAdvertisedTts;
 
     @Override
     public void onInitializeClient() {
+        ClientVoiceConfig.load();
         ClientVoiceConfig cfg = ClientVoiceConfig.get();
         LOGGER.info("[wathebots-client] init (llm={} tts={} stt={})",
                 cfg.enableLlmWorker, cfg.enableTts, cfg.enableStt);
@@ -43,10 +54,17 @@ public class WatheBotsClient implements ClientModInitializer {
                 "category.wathebots.voice"));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
-            ClientVoiceConfig c = ClientVoiceConfig.get();
-            if (ClientPlayNetworking.canSend(SpeechPayloads.SpeechCapabilityPayload.ID)) {
-                ClientPlayNetworking.send(new SpeechPayloads.SpeechCapabilityPayload(c.enableLlmWorker, c.enableTts));
-            }
+            // Re-read wathebots-client.json on every join so edits work without restarting Minecraft!
+            ClientVoiceConfig.load();
+            lastAdvertisedLlm = null;
+            lastAdvertisedTts = null;
+            probeTicker = 0;
+            probeAndAdvertiseAsync(client, true);
+        });
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            lastAdvertisedLlm = null;
+            lastAdvertisedTts = null;
         });
 
         // 1. Server dispatches a grounded LLM job to ONE opted-in client
@@ -76,7 +94,7 @@ public class WatheBotsClient implements ClientModInitializer {
             });
         });
 
-        // 3. Per-client-tick: update 3D OpenAL positions & poll STT Push-to-Talk
+        // 3. Per-client-tick: update 3D OpenAL positions, poll STT Push-to-Talk, and re-probe every 10s
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SpatialAudioEngine.tick(client);
             if (pttKey != null) {
@@ -85,6 +103,50 @@ public class WatheBotsClient implements ClientModInitializer {
                 else if (!down && wasPttDown) ClientSttCapture.stopAndTranscribe();
                 wasPttDown = down;
             }
+            if (client.getNetworkHandler() != null && ++probeTicker >= 200) {
+                probeTicker = 0;
+                probeAndAdvertiseAsync(client, false);
+            }
         });
+    }
+
+    /**
+     * Checks off-thread whether the configured local LLM port is actually listening;
+     * only advertises {@code hasLlm=true} when reachable (and automatically upgrades
+     * mid-game as soon as the player starts Ollama!).
+     */
+    private static void probeAndAdvertiseAsync(MinecraftClient client, boolean forceReload) {
+        CompletableFuture.runAsync(() -> {
+            if (forceReload) ClientVoiceConfig.load();
+            ClientVoiceConfig c = ClientVoiceConfig.get();
+            boolean llmLive = c.enableLlmWorker && isEndpointReachable(c.llmEndpoint);
+            boolean ttsWant = c.enableTts;
+            if (Boolean.valueOf(llmLive).equals(lastAdvertisedLlm)
+                    && Boolean.valueOf(ttsWant).equals(lastAdvertisedTts)) {
+                return;
+            }
+            client.execute(() -> {
+                if (ClientPlayNetworking.canSend(SpeechPayloads.SpeechCapabilityPayload.ID)) {
+                    ClientPlayNetworking.send(new SpeechPayloads.SpeechCapabilityPayload(llmLive, ttsWant));
+                    lastAdvertisedLlm = llmLive;
+                    lastAdvertisedTts = ttsWant;
+                    LOGGER.info("[wathebots-client] advertised capability: llm={} tts={}", llmLive, ttsWant);
+                }
+            });
+        });
+    }
+
+    private static boolean isEndpointReachable(String url) {
+        try {
+            URI uri = URI.create(url);
+            String host = uri.getHost() != null ? uri.getHost() : "127.0.0.1";
+            int port = uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress(host, port), 350);
+                return true;
+            }
+        } catch (Exception e) {
+            return false;
+        }
     }
 }
