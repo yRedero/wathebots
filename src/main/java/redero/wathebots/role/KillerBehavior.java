@@ -38,6 +38,7 @@ public class KillerBehavior implements RoleBehavior {
     private int cooldownWalkAwayTicks;
     private int holsterDelayTicks;
     private int rebuyCheckTicks;
+    private boolean secretMurderRound;
 
     @Override
     public void onStart(BotController ctx) {
@@ -52,8 +53,8 @@ public class KillerBehavior implements RoleBehavior {
 
         ServerWorld world = ctx.bot.getServerWorld();
         GameWorldComponent game = GameWorldComponent.KEY.get(world);
-        if (game.getGameMode() != WatheGameModes.SECRET_MURDER
-                && game.getGameMode() != WatheGameModes.LOOSE_ENDS) {
+        secretMurderRound = game.getGameMode() == WatheGameModes.SECRET_MURDER;
+        if (!secretMurderRound && game.getGameMode() != WatheGameModes.LOOSE_ENDS) {
             teammates.addAll(game.getAllKillerTeamPlayers());
             teammates.remove(ctx.bot.getUuid());
         }
@@ -145,10 +146,26 @@ public class KillerBehavior implements RoleBehavior {
             WatheActions.selectHotbarSlot(bot, s -> s.isOf(WatheItems.KNIFE));
             ctx.steering.face(target.getEyePos());
             if (reactionTicks <= 0) {
-                reactionTicks = ctx.personality.reactionDelayTicks(ctx.random, 8, 26);
+                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 26);
+                // In secret_murder everyone is dangerous (incl. roof threats) — react faster
+                if (secretMurderRound) base = Math.max(5, Math.round(base * 0.7f));
+                reactionTicks = base;
             } else {
                 reactionTicks--;
                 if (reactionTicks == 0) {
+                    // On an open-sky outside carriage with 0 witnesses, try knocking the target off the train!
+                    if (witnesses.isEmpty() && bot.getServerWorld().isSkyVisible(target.getBlockPos())
+                            && ctx.random.nextFloat() < 0.45f) {
+                        var dir = target.getPos().subtract(bot.getPos());
+                        double sideZ = target.getZ() >= -536.0 ? 1.0 : -1.0;
+                        target.addVelocity(dir.x * 0.12, 0.28, sideZ * 0.72);
+                        target.velocityModified = true;
+                        bot.swingHand(net.minecraft.util.Hand.MAIN_HAND);
+                        targetId = null;
+                        holsterDelayTicks = 10;
+                        cooldownWalkAwayTicks = 100 + ctx.random.nextInt(120);
+                        return;
+                    }
                     if (WatheActions.tryStab(bot, target)) {
                         targetId = null;
                         // Keep the knife visibly drawn briefly before holstering (readable & fair)

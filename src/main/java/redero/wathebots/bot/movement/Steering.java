@@ -46,9 +46,9 @@ public class Steering {
     private static final int WP_PROGRESS_WINDOW = 50;
     private static final double WP_MIN_PROGRESS_SQ = 0.30 * 0.30;
     private static final int WP_MAX_SKIPS = 3;
-    private static final float WALK_TURN_SPEED = 7.5f;
-    private static final float IDLE_TURN_SPEED = 4.0f;
-    private static final float ALERT_TURN_SPEED = 11.0f;
+    private static final float WALK_TURN_SPEED = 13.5f;
+    private static final float IDLE_TURN_SPEED = 8.5f;
+    private static final float ALERT_TURN_SPEED = 20.0f;
 
     private final ServerPlayerEntity bot;
     private final EntityPlayerActionPack actionPack;
@@ -68,6 +68,8 @@ public class Steering {
     private float yieldStrafe;
     private int peaceSignTicks;
     private int doorCooldownTicks;
+    private int gaitTick;
+    private float gaitAmplitude;
     private float backoffStrafe;
     private float feelerBias; // remembers left/right turn choice to avoid jitter
 
@@ -139,6 +141,10 @@ public class Steering {
         clearWaypoints();
         this.actionPack.setSprinting(false);
         this.actionPack.stopMovement();
+    }
+
+    public void setGaitAmplitude(float amp) {
+        this.gaitAmplitude = amp;
     }
 
     /** Set a smooth idle look angle (interpolated gradually each tick). */
@@ -380,6 +386,12 @@ public class Steering {
         double rightZ = -Math.sin(yawRad);
         float forward = (float) MathHelper.clamp(moveDir.x * fwdX + moveDir.z * fwdZ, -0.4, 1.0);
         float strafe = (float) MathHelper.clamp(moveDir.x * rightX + moveDir.z * rightZ, -0.85, 0.85);
+        // Subtle organic strafe weave so bots don't march in dead-straight robotic lines
+        if (gaitAmplitude > 0.0f && forward > 0.5f && backoffTicks == 0 && yieldTicks == 0) {
+            gaitTick++;
+            float weave = (float) Math.sin(gaitTick * 0.12) * gaitAmplitude;
+            strafe = MathHelper.clamp(strafe + weave, -0.85f, 0.85f);
+        }
 
         actionPack.setForward(forward);
         actionPack.setStrafing(strafe);

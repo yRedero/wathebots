@@ -23,6 +23,12 @@ public class BotPersonality {
         PARANOID
     }
 
+    public enum GaitStyle {
+        DIRECT,
+        STRAFE_CASUAL,
+        SWAYING
+    }
+
     public final float aggression;
     public final float caution;
     public final float curiosity;
@@ -32,6 +38,7 @@ public class BotPersonality {
     /** Willingness (as killer) to risk a 1-witness kill and try to frame the witness. */
     public final float crazy;
     public final Quirk quirk;
+    public final GaitStyle gait;
 
     public BotPersonality(Random random) {
         this.aggression = 0.15f + random.nextFloat() * 0.80f;
@@ -44,6 +51,8 @@ public class BotPersonality {
         this.crazy = random.nextFloat() * random.nextFloat();
         Quirk[] quirks = Quirk.values();
         this.quirk = quirks[random.nextInt(quirks.length)];
+        GaitStyle[] gaits = GaitStyle.values();
+        this.gait = gaits[random.nextInt(gaits.length)];
     }
 
     public float hitChance() {
@@ -70,7 +79,7 @@ public class BotPersonality {
 
     public String summary() {
         return String.format(Locale.ROOT,
-                "quirk=%s agg=%.2f cau=%.2f cur=%.2f skl=%.2f std=%.2f soc=%.2f crz=%.2f",
-                quirk, aggression, caution, curiosity, skill, steadiness, socialness, crazy);
+                "quirk=%s gait=%s agg=%.2f cau=%.2f cur=%.2f skl=%.2f std=%.2f soc=%.2f crz=%.2f",
+                quirk, gait, aggression, caution, curiosity, skill, steadiness, socialness, crazy);
     }
 }

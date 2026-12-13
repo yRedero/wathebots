@@ -58,6 +58,14 @@ public final class BotsCommand {
                 .then(literal("memory")
                         .then(CommandManager.argument("name", StringArgumentType.word())
                                 .executes(BotsCommand::memory)))
+                .then(literal("goto")
+                        .then(CommandManager.argument("name", StringArgumentType.word())
+                                .then(CommandManager.argument("x", IntegerArgumentType.integer())
+                                        .then(CommandManager.argument("y", IntegerArgumentType.integer())
+                                                .then(CommandManager.argument("z", IntegerArgumentType.integer())
+                                                        .executes(ctx -> gotoCmd(ctx, false))
+                                                        .then(literal("roof")
+                                                                .executes(ctx -> gotoCmd(ctx, true))))))))
                 .then(literal("nav")
                         .executes(BotsCommand::navStats)
                         .then(literal("rebuild").executes(BotsCommand::navRebuild))
@@ -161,6 +169,24 @@ public final class BotsCommand {
         long now = controller.bot.getServerWorld().getTime();
         context.getSource().sendFeedback(() -> Text.literal(
                 controller.name + " memory: " + controller.memory.summary(now)), false);
+        return 1;
+    }
+
+    private static int gotoCmd(CommandContext<ServerCommandSource> context, boolean allowRoof) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        String name = StringArgumentType.getString(context, "name");
+        BotController controller = registry.byName(name);
+        if (controller == null) {
+            context.getSource().sendError(Text.literal("No bot named '" + name + "'."));
+            return 0;
+        }
+        int x = IntegerArgumentType.getInteger(context, "x");
+        int y = IntegerArgumentType.getInteger(context, "y");
+        int z = IntegerArgumentType.getInteger(context, "z");
+        controller.forceGoto(new net.minecraft.util.math.Vec3d(x + 0.5, y, z + 0.5), allowRoof);
+        context.getSource().sendFeedback(() -> Text.literal(
+                controller.name + " heading to (" + x + ", " + y + ", " + z + ")" + (allowRoof ? " [roof]" : "")), false);
         return 1;
     }
 

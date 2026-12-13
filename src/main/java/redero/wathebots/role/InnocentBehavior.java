@@ -149,6 +149,10 @@ public class InnocentBehavior implements RoleBehavior {
                     if (buddy.get().isSneaking() || ctx.random.nextFloat() < (0.25f + p.socialness * 0.4f)) {
                         ctx.steering.triggerPeaceSign();
                     }
+                    // When attending a social gathering, prefer sitting down with the group!
+                    if (ctx.random.nextFloat() < 0.65f) {
+                        ctx.requestSitGoal();
+                    }
                     return;
                 } else {
                     ctx.moveTo(buddy.get().getPos(), false);

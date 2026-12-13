@@ -110,6 +110,12 @@ public class BotController {
         this.random = new Random(bot.getUuid().getLeastSignificantBits() ^ System.nanoTime());
         this.personality = new BotPersonality(this.random);
         this.steering = new Steering(bot);
+        float gaitAmp = switch (this.personality.gait) {
+            case DIRECT -> 0.0f;
+            case STRAFE_CASUAL -> 0.22f;
+            case SWAYING -> 0.34f;
+        };
+        this.steering.setGaitAmplitude(gaitAmp);
         this.scanOffset = Math.abs(bot.getUuid().hashCode()) % SIGHT_SCAN_INTERVAL;
         this.nextLobbyLookTick = 40 + random.nextInt(80);
     }
@@ -380,6 +386,7 @@ public class BotController {
                 }
                 if (bot.squaredDistanceTo(targetSeat.toCenterPos()) <= 2.2 * 2.2) {
                     steering.stop();
+                    steering.face(targetSeat.toCenterPos());
                     if (NavTargets.sitOn(bot, targetSeat)) {
                         seated = true;
                         goalTimerTicks = 160 + random.nextInt(220); // sit 8–19s
@@ -482,10 +489,10 @@ public class BotController {
         } catch (Exception ignored) {}
 
         float roll = random.nextFloat();
-        if (roll < 0.36f && seatCooldownTicks <= 0) {
+        if (roll < 0.52f && seatCooldownTicks <= 0) {
             activityGoal = ActivityGoal.SIT_LOUNGE;
             pauseTicks = 10 + random.nextInt(20);
-        } else if (!inCorridor && roll < 0.54f) {
+        } else if (!inCorridor && roll < 0.66f) {
             // Only linger in open social/cabin spaces, never stop in narrow hallways or doorways
             activityGoal = ActivityGoal.LINGER;
             goalTimerTicks = 80 + random.nextInt(120); // 4–10s calm pause
@@ -510,6 +517,32 @@ public class BotController {
      * A* path over the train nav grid when the goal is far; the waypoints take over
      * steering as soon as the search result lands (see {@link #onPathResult}).
      */
+    /** Request a sit-down goal immediately (e.g. when joining a social gathering). */
+    public void requestSitGoal() {
+        if (!seated && seatCooldownTicks <= 0) {
+            activityGoal = ActivityGoal.SIT_LOUNGE;
+            targetSeat = null;
+            pauseTicks = 0;
+        }
+    }
+
+    /** Debug/command hook: force this bot to path immediately to {@code goal}. */
+    public void forceGoto(Vec3d goal, boolean allowRoof) {
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        targetSeat = null;
+        pauseTicks = 0;
+        activityGoal = ActivityGoal.VISIT_CAR;
+        steering.setTarget(goal, false);
+        navGoal = null;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid != null) {
+            navGoal = AsyncPathfinder.request(bot.getUuid(), grid,
+                    BlockPos.ofFloored(bot.getPos()), BlockPos.ofFloored(goal),
+                    collectKeyNames(), doorsUnlockable(), allowRoof);
+        }
+    }
+
     public boolean canUseRoof() {
         return role != null && role.canUseKiller();
     }
