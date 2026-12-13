@@ -66,6 +66,7 @@ public class Steering {
     private int backoffTicks;
     private int yieldTicks;
     private float yieldStrafe;
+    private int peaceSignTicks;
     private int doorCooldownTicks;
     private float backoffStrafe;
     private float feelerBias; // remembers left/right turn choice to avoid jitter
@@ -154,8 +155,21 @@ public class Steering {
         applySmoothLook(ALERT_TURN_SPEED);
     }
 
-    /** Advance smooth head rotation even when standing still or sitting. */
+    /** Briefly crouch-tap 2–3 times as a friendly non-verbal "peace sign" greeting. */
+    public void triggerPeaceSign() {
+        if (peaceSignTicks <= 0) {
+            peaceSignTicks = 24;
+        }
+    }
+
+    /** Advance smooth head rotation (and any active peace-sign crouch rhythm) when standing still or sitting. */
     public void tickIdleLook() {
+        if (peaceSignTicks > 0) {
+            peaceSignTicks--;
+            // 2–3 quick crouch taps: 4 ticks down, 4 ticks up
+            actionPack.setSneaking((peaceSignTicks / 4) % 2 == 1 && peaceSignTicks > 0);
+            if (peaceSignTicks == 0) actionPack.setSneaking(false);
+        }
         if (hasDesiredLook) {
             applySmoothLook(IDLE_TURN_SPEED);
         }

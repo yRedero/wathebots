@@ -4,6 +4,7 @@ import carpet.patches.EntityPlayerMPFake;
 import dev.doctor4t.wathe.api.Role;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
 import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
+import dev.doctor4t.wathe.cca.PlayerMoodComponent;
 import dev.doctor4t.wathe.index.WatheItems;
 import net.minecraft.block.BlockState;
 import net.minecraft.component.DataComponentTypes;
@@ -52,12 +53,14 @@ public class BotController {
     public Role role;
 
     private enum ActivityGoal {
-        /** Travel to a destination in another car further along the train. */
+        /** Travel to a social lounge/bar or cabin in another car. */
         VISIT_CAR,
         /** Find a nearby couch/bar stool and sit down for a while. */
         SIT_LOUNGE,
-        /** Pause calmly and glance around smoothly. */
-        LINGER
+        /** Pause calmly in an open social/cabin area and glance around smoothly. */
+        LINGER,
+        /** Low/moderate-priority mood task: head to an open-sky spot for fresh air. */
+        FRESH_AIR
     }
 
     private RoleBehavior behavior;
@@ -330,12 +333,32 @@ public class BotController {
                     pickNextActivityGoal();
                 }
             }
+            case FRESH_AIR -> {
+                if (!steering.hasTarget()) {
+                    TrainNavGrid grid = NavGridManager.get();
+                    BlockPos sky = grid != null && grid.isComplete()
+                            ? grid.findSkyVisibleReachable(bot.getServerWorld(), bot.getBlockPos(), canUseRoof(), random)
+                            : null;
+                    if (sky != null) {
+                        moveTo(new Vec3d(sky.getX() + 0.5, sky.getY(), sky.getZ() + 0.5), false);
+                        goalTimerTicks = 200; // breathe fresh air up to 10s once arrived
+                    } else {
+                        pickNextActivityGoal();
+                    }
+                    return;
+                }
+                if (steering.tick()) {
+                    // Arrived at sky-visible spot: pause until mood task clears or timer runs out
+                    activityGoal = ActivityGoal.LINGER;
+                    goalTimerTicks = 180;
+                }
+            }
             case VISIT_CAR -> {
                 if (!steering.hasTarget()) {
                     Optional<Vec3d> target = Optional.empty();
                     TrainNavGrid grid = NavGridManager.get();
                     if (grid != null && grid.isComplete()) {
-                        BlockPos reachable = grid.randomReachableFrom(bot.getBlockPos(), 10.0, 48.0, canUseRoof(), random);
+                        BlockPos reachable = grid.randomSocialSpotFrom(bot.getBlockPos(), 10.0, 48.0, canUseRoof(), random);
                         if (reachable != null) {
                             target = Optional.of(new Vec3d(reachable.getX() + 0.5, reachable.getY(), reachable.getZ() + 0.5));
                         }
@@ -370,8 +393,22 @@ public class BotController {
             byte f = grid.flagsAt(bot.getBlockX(), bot.getBlockY(), bot.getBlockZ());
             inCorridor = (f & (TrainNavGrid.F_CORRIDOR | TrainNavGrid.F_DOOR)) != 0;
         }
+        // Mood-driven mission urge (low priority when mood is healthy; rises as mood drops)
+        try {
+            PlayerMoodComponent moodComp = PlayerMoodComponent.KEY.get(bot);
+            float mood = moodComp.getMood();
+            if (mood < 0.72f && moodComp.tasks.containsKey(PlayerMoodComponent.Task.OUTSIDE)) {
+                float urge = mood < 0.35f ? 0.85f : 0.40f;
+                if (random.nextFloat() < urge) {
+                    activityGoal = ActivityGoal.FRESH_AIR;
+                    pauseTicks = 10 + random.nextInt(20);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {}
+
         float roll = random.nextFloat();
-        if (roll < 0.34f && seatCooldownTicks <= 0) {
+        if (roll < 0.36f && seatCooldownTicks <= 0) {
             activityGoal = ActivityGoal.SIT_LOUNGE;
             pauseTicks = 10 + random.nextInt(20);
         } else if (!inCorridor && roll < 0.54f) {

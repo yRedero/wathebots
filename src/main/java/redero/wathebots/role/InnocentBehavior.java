@@ -120,10 +120,11 @@ public class InnocentBehavior implements RoleBehavior {
             return;
         }
 
-        // 3. Occasional human pause / huddle near another passenger
+        // 3. Occasional human pause / huddle near another passenger (+ friendly sneak-tap peace sign!)
         if (socialPauseTicks > 0) {
             socialPauseTicks--;
             ctx.steering.stop();
+            ctx.steering.tickIdleLook();
             return;
         }
         if (!ctx.steering.hasTarget() && ctx.random.nextFloat() < (0.015f + p.socialness * 0.02f)) {
@@ -132,9 +133,12 @@ public class InnocentBehavior implements RoleBehavior {
                 if (buddy.get().distanceTo(bot) <= 3.5) {
                     socialPauseTicks = 40 + ctx.random.nextInt(60);
                     ctx.steering.face(buddy.get().getEyePos());
+                    if (buddy.get().isSneaking() || ctx.random.nextFloat() < (0.25f + p.socialness * 0.4f)) {
+                        ctx.steering.triggerPeaceSign();
+                    }
                     return;
                 } else {
-                    ctx.steering.setTarget(buddy.get().getPos(), false);
+                    ctx.moveTo(buddy.get().getPos(), false);
                     ctx.steering.tick();
                     return;
                 }

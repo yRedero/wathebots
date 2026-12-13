@@ -260,6 +260,68 @@ public final class TrainNavGrid {
         return best != null ? best : anyBest;
     }
 
+    /**
+     * Pick a reachable open social-wagon/cabin cell (explicitly excluding narrow
+     * {@link #F_CORRIDOR} and {@link #F_DOOR} cells), falling back to {@link #randomReachableFrom}.
+     */
+    public BlockPos randomSocialSpotFrom(BlockPos from, double minDist, double maxDist,
+                                         boolean allowRoof, java.util.Random random) {
+        int[] comp = this.components;
+        if (comp == null) return null;
+        BlockPos start = nearestWalkable(from, 3);
+        if (start == null) return null;
+        int myComp = comp[index(start.getX(), start.getY(), start.getZ())];
+        if (myComp == 0) return null;
+
+        double minSq = minDist * minDist;
+        double maxSq = maxDist * maxDist;
+        BlockPos best = null;
+        int seen = 0;
+        for (int idx = 0; idx < cells.length; idx++) {
+            if (comp[idx] != myComp) continue;
+            byte f = cells[idx];
+            if ((f & F_WALKABLE) == 0) continue;
+            if ((f & (F_CORRIDOR | F_DOOR)) != 0) continue; // stay out of hallways/doorways
+            if (!allowRoof && (f & F_ROOF) != 0) continue;
+            BlockPos p = posOf(idx);
+            double dSq = p.getSquaredDistance(start);
+            if (dSq >= minSq && dSq <= maxSq) {
+                seen++;
+                if (random.nextInt(seen) == 0) best = p;
+            }
+        }
+        return best != null ? best : randomReachableFrom(from, minDist, maxDist, allowRoof, random);
+    }
+
+    /**
+     * Find a reachable cell where the sky is visible (e.g. cargo flatcar / open deck)
+     * so bots can fulfill WATHE's {@code OUTSIDE} ("get some fresh air") mood task.
+     */
+    public BlockPos findSkyVisibleReachable(ServerWorld world, BlockPos from, boolean allowRoof, java.util.Random random) {
+        int[] comp = this.components;
+        if (comp == null) return null;
+        BlockPos start = nearestWalkable(from, 3);
+        if (start == null) return null;
+        int myComp = comp[index(start.getX(), start.getY(), start.getZ())];
+        if (myComp == 0) return null;
+
+        BlockPos best = null;
+        int seen = 0;
+        for (int idx = 0; idx < cells.length; idx++) {
+            if (comp[idx] != myComp) continue;
+            byte f = cells[idx];
+            if ((f & F_WALKABLE) == 0) continue;
+            if (!allowRoof && (f & F_ROOF) != 0) continue;
+            BlockPos p = posOf(idx);
+            if (!world.isChunkLoaded(p)) continue;
+            if (world.isSkyVisible(p)) {
+                seen++;
+                if (random.nextInt(seen) == 0) best = p;
+            }
+        }
+        return best;
+    }
+
     private void sampleColumn(ServerWorld world, int x, int z) {
         for (int y = minY; y < minY + sy; y++) {
             BlockPos feet = new BlockPos(x, y, z);

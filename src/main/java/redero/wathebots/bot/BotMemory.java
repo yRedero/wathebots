@@ -1,5 +1,6 @@
 package redero.wathebots.bot;
 
+import dev.doctor4t.wathe.cca.PlayerMoodComponent;
 import dev.doctor4t.wathe.entity.PlayerBodyEntity;
 import dev.doctor4t.wathe.index.WatheItems;
 import dev.doctor4t.wathe.index.tag.WatheItemTags;
@@ -7,6 +8,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.*;
@@ -18,6 +20,9 @@ import java.util.*;
 public class BotMemory {
     private static final double SIGHT_RANGE = 22.0;
     private static final double BODY_RANGE = 16.0;
+    /** Horizontal half-FOV (degrees) — bots only perceive what is actually on their screen. */
+    private static final float HALF_FOV_YAW_DEG = 58.0f;
+    private static final float HALF_FOV_PITCH_DEG = 48.0f;
     private static final long SUSPECT_TTL_TICKS = 20L * 45L;
 
     public record Sighting(UUID playerId, String name, Vec3d pos, long tick,
@@ -116,7 +121,23 @@ public class BotMemory {
         return Optional.ofNullable(sightings.get(playerId));
     }
 
-    /** Return the nearest currently-visible player holding a knife. */
+    /** True only if {@code targetPos} lies within the bot's forward on-screen FOV cone. */
+    public static boolean isInFieldOfView(ServerPlayerEntity observer, Vec3d targetPos) {
+        Vec3d eye = observer.getEyePos();
+        double dx = targetPos.x - eye.x;
+        double dy = targetPos.y - eye.y;
+        double dz = targetPos.z - eye.z;
+        double horizSq = dx * dx + dz * dz;
+        if (horizSq < 0.25) return true; // point-blank (touching)
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float dyaw = Math.abs(MathHelper.wrapDegrees(targetYaw - observer.getHeadYaw()));
+        if (dyaw > HALF_FOV_YAW_DEG) return false;
+        float targetPitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(horizSq)));
+        float dpitch = Math.abs(targetPitch - observer.getPitch());
+        return dpitch <= HALF_FOV_PITCH_DEG;
+    }
+
+    /** Return the nearest currently-visible (on-screen + LOS) player holding a knife. */
     public Optional<ServerPlayerEntity> nearestVisibleKnifeHolder(ServerPlayerEntity observer) {
         ServerPlayerEntity best = null;
         double bestDistSq = Double.MAX_VALUE;
@@ -124,7 +145,9 @@ public class BotMemory {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
             if (!other.getMainHandStack().isOf(WatheItems.KNIFE)) continue;
             double dSq = other.squaredDistanceTo(observer);
-            if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq && observer.canSee(other)) {
+            if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
+                    && isInFieldOfView(observer, other.getEyePos())
+                    && observer.canSee(other)) {
                 bestDistSq = dSq;
                 best = other;
             }
@@ -132,20 +155,30 @@ public class BotMemory {
         return Optional.ofNullable(best);
     }
 
-    /** Scan line-of-sight for nearby players and bodies. */
+    /** Scan on-screen FOV + line-of-sight for nearby players and bodies. */
     public void scan(ServerPlayerEntity observer, long now) {
         ServerWorld world = observer.getServerWorld();
+        boolean lowMoodPsychosis = false;
+        try {
+            lowMoodPsychosis = PlayerMoodComponent.KEY.get(observer).isLowerThanMid();
+        } catch (Exception ignored) {}
 
-        // Players
+        // Players (strictly on-screen FOV + unobstructed LOS)
         double sightSq = SIGHT_RANGE * SIGHT_RANGE;
         for (ServerPlayerEntity other : world.getPlayers()) {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
             if (other.squaredDistanceTo(observer) > sightSq) continue;
+            if (!isInFieldOfView(observer, other.getEyePos())) continue;
             if (!observer.canSee(other)) continue;
 
             ItemStack main = other.getMainHandStack();
             boolean knife = main.isOf(WatheItems.KNIFE);
             boolean gun = main.isIn(WatheItemTags.GUNS);
+
+            // Item psychosis at low mood: brief false knife glimpse (~1.5% per scan)
+            if (!knife && lowMoodPsychosis && observer.getRandom().nextFloat() < 0.015f) {
+                reportSuspicion(other.getUuid(), "hallucination", 0.45f, now + 20L * 10L);
+            }
 
             sightings.put(other.getUuid(), new Sighting(
                     other.getUuid(), other.getName().getString(), other.getPos(), now, knife, gun));
@@ -161,7 +194,7 @@ public class BotMemory {
         // Expire old suspicions
         seenKillers.entrySet().removeIf(e -> e.getValue().untilTick < now);
 
-        // Bodies
+        // Bodies (strictly on-screen FOV + LOS)
         Box box = observer.getBoundingBox().expand(BODY_RANGE);
         List<PlayerBodyEntity> bodies = world.getEntitiesByClass(
                 PlayerBodyEntity.class, box,
@@ -170,7 +203,9 @@ public class BotMemory {
         double bestDistSq = Double.MAX_VALUE;
         for (PlayerBodyEntity body : bodies) {
             double dSq = body.squaredDistanceTo(observer);
-            if (dSq < bestDistSq && observer.canSee(body)) {
+            if (dSq < bestDistSq
+                    && isInFieldOfView(observer, body.getPos().add(0, 0.4, 0))
+                    && observer.canSee(body)) {
                 bestDistSq = dSq;
                 closest = body;
             }
