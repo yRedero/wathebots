@@ -14,6 +14,9 @@
   "entrypoints": {
     "main": [
       "redero.wathebots.WatheBots"
+    ],
+    "client": [
+      "redero.wathebots.client.WatheBotsClient"
     ]
   },
   "depends": {
