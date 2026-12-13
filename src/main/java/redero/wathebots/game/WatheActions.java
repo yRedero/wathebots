@@ -253,6 +253,31 @@ public final class WatheActions {
         return true;
     }
 
+    /**
+     * Plant a {@link WatheItems#SCORPION} inside an unoccupied {@link dev.doctor4t.wathe.block.TrimmedBedBlock}.
+     */
+    public static boolean tryPlaceScorpion(ServerPlayerEntity killer, BlockPos bedPos) {
+        if (!killer.isAlive() || killer.isSpectator()) return false;
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        if (killer.squaredDistanceTo(bedPos.toCenterPos()) > 3.2 * 3.2) return false;
+        var world = killer.getServerWorld();
+        var st = world.getBlockState(bedPos);
+        if (!(st.getBlock() instanceof dev.doctor4t.wathe.block.TrimmedBedBlock)) return false;
+        BlockPos headPos = st.get(dev.doctor4t.wathe.block.TrimmedBedBlock.PART) == net.minecraft.block.enums.BedPart.HEAD
+                ? bedPos : bedPos.offset(st.get(dev.doctor4t.wathe.block.TrimmedBedBlock.FACING));
+        if (!(world.getBlockEntity(headPos) instanceof dev.doctor4t.wathe.block_entity.TrimmedBedBlockEntity bedBe)) {
+            return false;
+        }
+        if (bedBe.hasScorpion()) return false;
+        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.SCORPION)) < 0) return false;
+
+        bedBe.setHasScorpion(true, killer.getUuid());
+        if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
+        killer.swingHand(Hand.MAIN_HAND);
+        LOGGER.info("[wathebots] {} planted scorpion in bed at {}", killer.getName().getString(), headPos);
+        return true;
+    }
+
     public static int shopIndexOf(Item item) {
         for (int i = 0; i < GameConstants.SHOP_ENTRIES.size(); i++) {
             ShopEntry entry = GameConstants.SHOP_ENTRIES.get(i);

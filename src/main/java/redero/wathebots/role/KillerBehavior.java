@@ -120,6 +120,25 @@ public class KillerBehavior implements RoleBehavior {
             }
         }
 
+        // Active scorpion bed trap: when alone near an unoccupied bed, plant it!
+        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.SCORPION)) && ctx.canUseRoof()) {
+            var bed = redero.wathebots.bot.movement.NavTargets.findNearbyBed(
+                    bot.getServerWorld(), bot.getBlockPos(), 10);
+            if (bed.isPresent()) {
+                var pos = bed.get();
+                if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
+                    if (WatheActions.tryPlaceScorpion(bot, pos)) {
+                        holsterDelayTicks = 6;
+                        return;
+                    }
+                } else {
+                    ctx.moveTo(pos.toCenterPos(), false);
+                    ctx.steering.tick();
+                    return;
+                }
+            }
+        }
+
         // Active poison vial use: when alone near an unpoisoned food/drink tray, poison it!
         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL)) && ctx.canUseRoof()) {
             var tray = redero.wathebots.bot.movement.NavTargets.findNearbyFoodOrDrinkTray(
@@ -326,6 +345,15 @@ public class KillerBehavior implements RoleBehavior {
                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))
                 && ctx.random.nextFloat() < 0.45f) {
             WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
+            return;
+        }
+
+        // 3d. Tricky killers buy a Scorpion (150) to trap a cabin bed
+        if (balance >= 150
+                && ctx.personality.crazy > 0.40f
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.SCORPION))
+                && ctx.random.nextFloat() < 0.35f) {
+            WatheActions.tryBuy(bot, WatheItems.SCORPION);
             return;
         }
 

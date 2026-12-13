@@ -114,6 +114,7 @@ public class InnocentBehavior implements RoleBehavior {
                 if (bodyLookTicks == 0) {
                     boolean skeleton = redero.wathebots.bot.BotMemory.isBodySkeleton(inspectingBody);
                     long now = bot.getServerWorld().getTime();
+                    BotReportBus.announceBodyFound(ctx, inspectingBody.getPos(), skeleton);
                     // Notice anyone lingering near the body (potential false accusation!)
                     Optional<ServerPlayerEntity> nearby = ctx.memory.nearestPlayerTo(
                             bot, inspectingBody.getPos(), skeleton ? 4.5 : 7.5);

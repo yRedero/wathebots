@@ -62,6 +62,40 @@ public final class BotReportBus {
         }
     }
 
+    /**
+     * Announce discovering a corpse even when nobody is standing right next to it,
+     * so nearby passengers and vigilantes can gather and inspect the scene.
+     */
+    public static void announceBodyFound(BotController finder, net.minecraft.util.math.Vec3d pos, boolean skeleton) {
+        MinecraftServer server = finder.bot.getServer();
+        if (server == null) return;
+        long now = finder.bot.getServerWorld().getTime();
+        String msg = skeleton
+                ? "I found an old skeleton near x=" + (int) pos.x + "..."
+                : "There's a dead body near x=" + (int) pos.x + "!";
+        finder.memory.addClue("BODY_FOUND", skeleton ? "skeleton" : "body", msg, now, skeleton ? 0.55f : 0.90f);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        finder.bot.getUuidAsString(),
+                        finder.name,
+                        skeleton ? "curious" : "alert",
+                        "BODY_FOUND",
+                        skeleton ? "skeleton" : "body",
+                        msg,
+                        skeleton ? 0.55f : 0.90f));
+        if (!skeleton) {
+            BotRegistry.broadcastNoise(finder.bot.getServerWorld(), pos, 26.0,
+                    finder.bot.getUuid(), "body_found", 0.85f);
+        }
+        if (BotConfig.get().debugClues) {
+            Text dbg = Text.literal("[body] " + finder.name + ": " + msg);
+            for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(dbg, false);
+            }
+        }
+    }
+
     public static void reportSighting(
             BotController reporter,
             UUID suspectId,
