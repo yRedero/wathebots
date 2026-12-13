@@ -1,8 +1,10 @@
 package redero.wathebots.role;
 
 import dev.doctor4t.wathe.api.WatheGameModes;
+import dev.doctor4t.wathe.cca.GameTimeComponent;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
 import dev.doctor4t.wathe.cca.PlayerShopComponent;
+import dev.doctor4t.wathe.cca.WorldBlackoutComponent;
 import dev.doctor4t.wathe.index.WatheItems;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
@@ -84,7 +86,15 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        if (cooldownWalkAwayTicks > 0 || !knifeReady) {
+        boolean blackout = false;
+        boolean lateRound = false;
+        try {
+            blackout = WorldBlackoutComponent.KEY.get(bot.getWorld()).isBlackoutActive();
+            int remaining = GameTimeComponent.KEY.get(bot.getWorld()).getTime();
+            lateRound = remaining > 0 && remaining < 20 * 120; // under 2 minutes left
+        } catch (Exception ignored) {}
+
+        if ((cooldownWalkAwayTicks > 0 && !(blackout && cooldownWalkAwayTicks < 100)) || !knifeReady) {
             if (cooldownWalkAwayTicks > 0) cooldownWalkAwayTicks--;
             holsterKnife(bot);
             // Panic-sprint away right after a risky kill; walk calmly once composed
@@ -126,7 +136,8 @@ public class KillerBehavior implements RoleBehavior {
 
             if (witnesses.isEmpty()) {
                 canKill = true;
-            } else if (witnesses.size() == 1 && ctx.personality.willingToRiskOneWitness(ctx.random)) {
+            } else if (witnesses.size() == 1
+                    && (blackout || lateRound || ctx.personality.willingToRiskOneWitness(ctx.random))) {
                 canKill = true;
                 frameWitness = witnesses.get(0);
             } else {
@@ -180,7 +191,7 @@ public class KillerBehavior implements RoleBehavior {
                                     0.58f,
                                     true);
                         }
-                        cooldownWalkAwayTicks = 160 + ctx.random.nextInt(200);
+                        cooldownWalkAwayTicks = (lateRound ? 80 : 160) + ctx.random.nextInt(lateRound ? 90 : 200);
                         ctx.steering.stop();
                     }
                     return;

@@ -1,5 +1,7 @@
 package redero.wathebots.game;
 
+import dev.doctor4t.wathe.block.SmallDoorBlock;
+import dev.doctor4t.wathe.block_entity.DoorBlockEntity;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
 import dev.doctor4t.wathe.cca.PlayerShopComponent;
 import dev.doctor4t.wathe.game.GameConstants;
@@ -10,6 +12,8 @@ import dev.doctor4t.wathe.network.KnifeStabPayload;
 import dev.doctor4t.wathe.util.ShopEntry;
 import net.fabricmc.fabric.api.networking.v1.PacketSender;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.enums.DoubleBlockHalf;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -19,6 +23,8 @@ import net.minecraft.network.packet.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
 import redero.wathebots.bot.BotRegistry;
 
 import java.util.function.Predicate;
@@ -143,6 +149,35 @@ public final class WatheActions {
         BotRegistry.broadcastNoise(shooter.getServerWorld(), shooter.getPos(), 32.0,
                 shooter.getUuid(), "gunshot", 0.9f);
         LOGGER.info("[wathebots] {} missed a shot at {}", shooter.getName().getString(), intendedName);
+        return true;
+    }
+
+    /**
+     * Jam a door open/shut using a {@link WatheItems#CROWBAR}, emitting an audible
+     * {@code "crowbar"} noise that nearby bots can react to.
+     */
+    public static boolean tryCrowbarDoor(ServerPlayerEntity killer, BlockPos doorPos) {
+        if (!killer.isAlive() || killer.isSpectator()) return false;
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) return false;
+        if (killer.squaredDistanceTo(doorPos.toCenterPos()) > 3.2 * 3.2) return false;
+
+        var world = killer.getServerWorld();
+        BlockState state = world.getBlockState(doorPos);
+        BlockPos lower = (state.getBlock() instanceof SmallDoorBlock
+                && state.get(SmallDoorBlock.HALF) == DoubleBlockHalf.UPPER)
+                ? doorPos.down() : doorPos;
+        if (!(world.getBlockEntity(lower) instanceof DoorBlockEntity doorBe)) return false;
+        if (doorBe.isJammed() || doorBe.isBlasted()) return false;
+        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
+
+        doorBe.jam();
+        killer.swingHand(Hand.MAIN_HAND);
+        killer.getItemCooldownManager().set(
+                WatheItems.CROWBAR, GameConstants.ITEM_COOLDOWNS.getOrDefault(WatheItems.CROWBAR, 200));
+        BotRegistry.broadcastNoise(world, lower.toCenterPos(), 22.0,
+                killer.getUuid(), "crowbar", 0.85f);
+        LOGGER.info("[wathebots] {} crowbarred door at {}", killer.getName().getString(), lower);
         return true;
     }
 

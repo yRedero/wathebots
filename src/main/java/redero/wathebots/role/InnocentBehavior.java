@@ -1,6 +1,7 @@
 package redero.wathebots.role;
 
 import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
+import dev.doctor4t.wathe.cca.WorldBlackoutComponent;
 import dev.doctor4t.wathe.entity.PlayerBodyEntity;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
@@ -133,7 +134,24 @@ public class InnocentBehavior implements RoleBehavior {
             return;
         }
 
-        // 3. Occasional human pause / huddle near another passenger (+ friendly sneak-tap peace sign!)
+        // 3. During a blackout, cautious/paranoid innocents stick close to another player
+        boolean blackout = false;
+        try {
+            blackout = WorldBlackoutComponent.KEY.get(bot.getWorld()).isBlackoutActive();
+        } catch (Exception ignored) {}
+        if (blackout && (p.caution > 0.45f || p.quirk == BotPersonality.Quirk.PARANOID)) {
+            Optional<ServerPlayerEntity> buddy = ctx.memory.nearestPlayerTo(bot, bot.getPos(), 14.0);
+            if (buddy.isPresent() && buddy.get().distanceTo(bot) > 3.2) {
+                ctx.moveTo(buddy.get().getPos(), true);
+                ctx.steering.tick();
+                return;
+            }
+            ctx.steering.stop();
+            ctx.steering.tickIdleLook();
+            return;
+        }
+
+        // 4. Occasional human pause / huddle near another passenger (+ friendly sneak-tap peace sign!)
         if (socialPauseTicks > 0) {
             socialPauseTicks--;
             ctx.steering.stop();
