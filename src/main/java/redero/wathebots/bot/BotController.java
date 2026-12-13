@@ -4,20 +4,33 @@ import carpet.patches.EntityPlayerMPFake;
 import dev.doctor4t.wathe.api.Role;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
 import dev.doctor4t.wathe.cca.MapVariablesWorldComponent;
+import dev.doctor4t.wathe.index.WatheItems;
+import net.minecraft.block.BlockState;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LoreComponent;
+import net.minecraft.item.ItemStack;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
 import redero.wathebots.bot.movement.NavTargets;
 import redero.wathebots.bot.movement.Steering;
 import redero.wathebots.config.BotConfig;
+import redero.wathebots.nav.AsyncPathfinder;
+import redero.wathebots.nav.NavGridManager;
+import redero.wathebots.nav.TrainNavGrid;
 import redero.wathebots.role.InnocentBehavior;
 import redero.wathebots.role.KillerBehavior;
 import redero.wathebots.role.RoleBehavior;
 import redero.wathebots.role.VigilanteBehavior;
 
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
@@ -68,6 +81,14 @@ public class BotController {
     private BlockPos lastSeatPos;
     private int seatCooldownTicks;
 
+    // Async nav-grid path state (AsyncPathfinder)
+    private BlockPos navGoal; // snapped goal of the pending/active path request
+
+    // Un-bury / suffocation guard (eye-in-block sampling, see tickUnburyGuard)
+    private int unburyCounter;
+    private int buriedSamples;
+    private Vec3d lastSafePos;
+
     public BotController(EntityPlayerMPFake bot) {
         this.bot = bot;
         this.name = bot.getName().getString();
@@ -93,6 +114,9 @@ public class BotController {
         this.memory.reset();
         if (bot.hasVehicle()) bot.stopRiding();
         this.seated = false;
+        this.navGoal = null;
+        this.buriedSamples = 0;
+        AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
         // stagger first move so all bots don't bolt on the exact same tick
         this.pauseTicks = 20 + random.nextInt(60);
@@ -123,6 +147,8 @@ public class BotController {
             this.behavior.onStop(this);
             this.behavior = null;
         }
+        this.navGoal = null;
+        AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
     }
 
@@ -145,6 +171,9 @@ public class BotController {
         this.seated = false;
         this.lastSeatPos = null;
         this.seatCooldownTicks = 0;
+        this.navGoal = null;
+        this.buriedSamples = 0;
+        AsyncPathfinder.cancel(bot.getUuid());
         if (bot.hasVehicle()) bot.stopRiding();
         this.nextLobbyLookTick = age + 40 + random.nextInt(80);
     }
@@ -157,6 +186,8 @@ public class BotController {
             if (steering.hasTarget()) steering.stop();
             return;
         }
+
+        tickUnburyGuard();
 
         switch (phase) {
             case LOBBY -> tickLobby();
@@ -264,7 +295,7 @@ public class BotController {
                     Optional<BlockPos> seat = NavTargets.findNearbySeat(bot.getServerWorld(), bot, 7, random, exclude);
                     if (seat.isPresent()) {
                         targetSeat = seat.get();
-                        steering.setTarget(targetSeat.toCenterPos(), false);
+                        moveTo(targetSeat.toCenterPos(), false);
                     } else {
                         pickNextActivityGoal();
                     }
@@ -306,7 +337,7 @@ public class BotController {
                         target = NavTargets.pickInGameTarget(bot.getServerWorld(), bot, random);
                     }
                     if (target.isPresent()) {
-                        steering.setTarget(target.get(), allowSprint);
+                        moveTo(target.get(), allowSprint);
                     } else {
                         pauseTicks = 40;
                     }
@@ -321,6 +352,8 @@ public class BotController {
 
     private void pickNextActivityGoal() {
         targetSeat = null;
+        navGoal = null; // drop any pending path for the previous goal
+        AsyncPathfinder.cancel(bot.getUuid());
         float roll = random.nextFloat();
         if (roll < 0.32f && seatCooldownTicks <= 0) {
             activityGoal = ActivityGoal.SIT_LOUNGE;
@@ -340,6 +373,160 @@ public class BotController {
         if (targetSeat != null) lastSeatPos = targetSeat;
         targetSeat = null;
         seatCooldownTicks = 120 + random.nextInt(121); // 6–12 s
+    }
+
+    // ---------------------------------------------------------------- async nav integration
+
+    /**
+     * Long-distance move: steer directly right away and additionally request an async
+     * A* path over the train nav grid when the goal is far; the waypoints take over
+     * steering as soon as the search result lands (see {@link #onPathResult}).
+     */
+    public void moveTo(Vec3d goal, boolean allowSprint) {
+        steering.setTarget(goal, allowSprint);
+        navGoal = null;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || bot.squaredDistanceTo(goal) < 14.0 * 14.0) return; // short hop: direct steering suffices
+        navGoal = AsyncPathfinder.request(bot.getUuid(), grid,
+                BlockPos.ofFloored(bot.getPos()), BlockPos.ofFloored(goal),
+                collectKeyNames(), doorsUnlockable());
+    }
+
+    /** Drain hook from BotRegistry: apply the path only if it still matches our current goal. */
+    public void onPathResult(AsyncPathfinder.PathResult result) {
+        AsyncPathfinder.markDrained(result.botId());
+        if (navGoal == null || !navGoal.equals(result.goal())) return; // stale or superseded
+        if (!steering.hasTarget()) return;
+        steering.setWaypoints(result.path());
+        if (result.complete()) {
+            LOGGER.debug("[wathebots] {} got path to {} ({} waypoints)", name, result.goal(), result.path().size());
+        } else {
+            LOGGER.info("[wathebots] {} path to {} PARTIAL ({} waypoints — goal beyond the sampled frontier?)",
+                    name, result.goal(), result.path().size());
+        }
+    }
+
+    /** Key names carried in the inventory (lore line 1 of each {@code WatheItems.KEY} = the door's key name). */
+    private Set<String> collectKeyNames() {
+        Set<String> keys = new HashSet<>();
+        for (ItemStack stack : bot.getInventory().main) {
+            String keyName = keyNameOf(stack);
+            if (keyName != null) keys.add(keyName);
+        }
+        String offhand = keyNameOf(bot.getOffHandStack());
+        if (offhand != null) keys.add(offhand);
+        return keys;
+    }
+
+    private static String keyNameOf(ItemStack stack) {
+        if (stack == null || !stack.isOf(WatheItems.KEY)) return null;
+        LoreComponent lore = stack.get(DataComponentTypes.LORE);
+        if (lore == null || lore.lines().isEmpty()) return null;
+        return lore.lines().getFirst().getString();
+    }
+
+    /** Event mode lets bots open any locked door by interaction; in keys mode only a lockpick generalizes. */
+    private boolean doorsUnlockable() {
+        if (!"keys".equalsIgnoreCase(BotConfig.get().doorMode)) return true;
+        for (ItemStack stack : bot.getInventory().main) {
+            if (stack.isOf(WatheItems.LOCKPICK)) return true;
+        }
+        return bot.getOffHandStack().isOf(WatheItems.LOCKPICK);
+    }
+
+    // ---------------------------------------------------------------- un-bury / suffocation guard
+
+    /**
+     * Samples the eye position every 10 ticks; three consecutive samples inside a
+     * colliding block mean the bot is pinned against a wall/railing and taking
+     * suffocation damage (observed twice after round-end lobby teleports). Teleports
+     * it somewhere breathable instead of waiting for Carpet to disconnect the corpse.
+     */
+    private void tickUnburyGuard() {
+        if (++unburyCounter < 10) return;
+        unburyCounter = 0;
+        ServerWorld world = bot.getServerWorld();
+        Vec3d eye = bot.getEyePos();
+        BlockPos eyePos = BlockPos.ofFloored(eye);
+        boolean buried = false;
+        if (world.isChunkLoaded(eyePos)) {
+            VoxelShape shape = world.getBlockState(eyePos).getCollisionShape(world, eyePos);
+            if (!shape.isEmpty()) {
+                Box b = shape.getBoundingBox(); // block-local bounds
+                buried = eye.x >= eyePos.getX() + b.minX && eye.x < eyePos.getX() + b.maxX
+                        && eye.y >= eyePos.getY() + b.minY && eye.y < eyePos.getY() + b.maxY
+                        && eye.z >= eyePos.getZ() + b.minZ && eye.z < eyePos.getZ() + b.maxZ;
+            }
+        }
+        if (buried) {
+            if (++buriedSamples >= 3) emergencyUnbury();
+        } else {
+            buriedSamples = 0;
+            lastSafePos = bot.getPos();
+        }
+    }
+
+    private void emergencyUnbury() {
+        ServerWorld world = bot.getServerWorld();
+        LOGGER.warn("[wathebots] {} buried at {} — un-burying", name, BlockPos.ofFloored(bot.getEyePos()));
+        if (bot.hasVehicle()) bot.stopRiding();
+        steering.stop();
+        navGoal = null;
+        AsyncPathfinder.cancel(bot.getUuid());
+        targetSeat = null;
+        seated = false;
+        activityGoal = ActivityGoal.VISIT_CAR;
+        goalTimerTicks = 0;
+        pauseTicks = 40 + random.nextInt(60);
+        buriedSamples = 0;
+
+        Vec3d dest = findBreathableSpot(world, lastSafePos != null ? lastSafePos : bot.getPos());
+        if (dest == null) dest = findBreathableColumnUp(world, bot.getPos());
+        if (dest != null) {
+            bot.teleport(world, dest.x, dest.y, dest.z, bot.getYaw(), bot.getPitch());
+            bot.velocityModified = true;
+            lastSafePos = dest;
+            LOGGER.info("[wathebots] {} un-buried to {}", name, dest);
+        }
+    }
+
+    /** Ring scan around {@code center} for a cell with clear feet+head and something solid below. */
+    private static Vec3d findBreathableSpot(ServerWorld world, Vec3d center) {
+        BlockPos base = BlockPos.ofFloored(center);
+        for (int ring = 0; ring <= 4; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                    for (int yOff : new int[]{0, 1, -1, 2}) {
+                        BlockPos p = base.add(dx, yOff, dz);
+                        if (!world.isChunkLoaded(p)) continue;
+                        if (!world.getBlockState(p).getCollisionShape(world, p).isEmpty()) continue;
+                        BlockPos head = p.up();
+                        if (!world.getBlockState(head).getCollisionShape(world, head).isEmpty()) continue;
+                        BlockPos below = p.down();
+                        BlockState belowState = world.getBlockState(below);
+                        boolean supported = !belowState.getCollisionShape(world, below).isEmpty()
+                                || belowState.isSideSolidFullSquare(world, below, Direction.UP);
+                        if (!supported) continue;
+                        return new Vec3d(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Last resort: straight up from the current position until feet+head are clear. */
+    private static Vec3d findBreathableColumnUp(ServerWorld world, Vec3d pos) {
+        BlockPos base = BlockPos.ofFloored(pos);
+        for (int y = 0; y <= 5; y++) {
+            BlockPos p = base.up(y);
+            if (!world.getBlockState(p).getCollisionShape(world, p).isEmpty()) continue;
+            BlockPos head = p.up();
+            if (!world.getBlockState(head).getCollisionShape(world, head).isEmpty()) continue;
+            return new Vec3d(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
+        }
+        return null;
     }
 
     private void tickAmbientLook() {

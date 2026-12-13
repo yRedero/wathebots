@@ -1,0 +1,367 @@
+package redero.wathebots.nav;
+
+import dev.doctor4t.wathe.block.DoorPartBlock;
+import dev.doctor4t.wathe.block_entity.DoorBlockEntity;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.StairsBlock;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.shape.VoxelShape;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Incremental walkability snapshot of WATHE's {@code playArea} (the train interior).
+ *
+ * <p>The Harpy Express train is a static structure: WATHE clones it from a template
+ * region into a fixed paste box at round start ("Train reset") and never moves it
+ * during the round. But with simulation distance 8 the 370-block-long play area is
+ * never fully loaded at once, so sampling is <b>incremental</b>: {@link #buildPass}
+ * samples as many not-yet-loaded columns as fit into a small time budget and is
+ * called again every ~10 ticks. Unsampled columns read as walls, so A* plans inside
+ * the sampled frontier; as bots move and chunks load, the grid grows.</p>
+ *
+ * <p>All sampling happens on the server thread (block-state reads); the arrays and
+ * the concurrent door-key map are then read lock-free by {@link AsyncPathfinder}
+ * workers. Element-wise writes are atomic, so a worker may briefly see a stale flag
+ * — harmless.</p>
+ *
+ * <p>Cell rules (feet position {@code (x, y, z)}):</p>
+ * <ul>
+ *   <li>{@link #F_WALKABLE}: body fits (feet cell empty <i>or</i> a standable partial
+ *       block inside it, e.g. slab/carpet with top ≤ 0.65) and either the block below
+ *       is a full-top or step-like support, or the cell itself holds that standable
+ *       partial block.</li>
+ *   <li>{@link #F_DOOR}: door cell — a portal node in A*, passability gated by key
+ *       name / door mode, never by the open state at build time.</li>
+ *   <li>Height changes: {@code dy = ±1} edges only when one of the two cells carries
+ *       {@link #F_STEP}. Full-cube to full-cube height changes are walls — this keeps
+ *       bots from pathing up onto bar counters and table tops.</li>
+ *   <li>{@link #F_CORRIDOR}: solid-ish on two opposite sides (tight hallway).</li>
+ *   <li>{@link #F_FURNITURE}: neighbouring column has collision — mild A* cost
+ *       penalty so bots prefer aisle centres.</li>
+ * </ul>
+ */
+public final class TrainNavGrid {
+    public static final byte F_WALKABLE = 1;
+    public static final byte F_DOOR = 2;
+    public static final byte F_CORRIDOR = 4;
+    public static final byte F_FURNITURE = 8;
+    public static final byte F_STEP = 16;
+
+    private static final int MAX_HEIGHT = 18;
+    private static final long MAX_CELLS = 600_000L;
+    /**
+     * Partial block inside the feet cell you can stand on (slab, carpet, plate, …).
+     * Jumping is disabled server-side (redero), so only vanilla auto-step (~0.58)
+     * height changes are climbable — keep this at/below that.
+     */
+    private static final double STANDABLE_MAX_Y = 0.6;
+    /** support block below the feet that counts as step-like (same auto-step limit) */
+    private static final double STEP_SUPPORT_MAX_Y = 0.6;
+
+    private final int minX, minY, minZ;
+    private final int sx, sy, sz;
+    private final byte[] cells;
+    private final boolean[] sampledCols; // sx*sz, raster over (x, z)
+    private final Map<Integer, String> doorKeys = new ConcurrentHashMap<>();
+
+    private int cursor;
+    private int sampledCount;
+    private int walkableCount;
+    private int doorCount;
+    private int corridorCount;
+    private final long createdTick;
+    private long buildNanos;
+
+    private TrainNavGrid(int minX, int minY, int minZ, int sx, int sy, int sz,
+                         byte[] cells, boolean[] sampledCols, long createdTick) {
+        this.minX = minX; this.minY = minY; this.minZ = minZ;
+        this.sx = sx; this.sy = sy; this.sz = sz;
+        this.cells = cells;
+        this.sampledCols = sampledCols;
+        this.createdTick = createdTick;
+    }
+
+    /** Allocate a grid for the play area. Pure bounds math, no world reads. */
+    public static TrainNavGrid create(Box playArea, long nowTick) {
+        if (playArea == null) return null;
+        int bx0 = (int) Math.floor(playArea.minX);
+        int bx1 = (int) Math.floor(playArea.maxX);
+        int bz0 = (int) Math.floor(playArea.minZ);
+        int bz1 = (int) Math.floor(playArea.maxZ);
+        int by0 = (int) Math.floor(playArea.minY);
+        int by1 = (int) Math.floor(playArea.maxY);
+        if (bx1 < bx0 || bz1 < bz0 || by1 < by0) return null;
+        if (by1 - by0 + 1 > MAX_HEIGHT) by1 = by0 + MAX_HEIGHT - 1;
+
+        int gx = bx1 - bx0 + 1;
+        int gy = by1 - by0 + 1;
+        int gz = bz1 - bz0 + 1;
+        if (gx < 2 || gy < 2 || gz < 2) return null;
+        long volume = (long) gx * gy * gz;
+        if (volume > MAX_CELLS) return null;
+
+        return new TrainNavGrid(bx0, by0, bz0, gx, gy, gz,
+                new byte[(int) volume], new boolean[gx * gz], nowTick);
+    }
+
+    // ------------------------------------------------------------------ incremental sampling
+
+    public boolean isComplete() {
+        return sampledCount >= sampledCols.length;
+    }
+
+    public double progress() {
+        return sampledCols.length == 0 ? 1.0 : (double) sampledCount / sampledCols.length;
+    }
+
+    /**
+     * Sample not-yet-sampled columns until the time budget (nanos) runs out or
+     * everything is done. Server thread only.
+     *
+     * @return {@code true} when the grid is now complete
+     */
+    public boolean buildPass(ServerWorld world, long budgetNanos) {
+        long t0 = System.nanoTime();
+        while (cursor < sampledCols.length) {
+            int colIdx = cursor++;
+            if (sampledCols[colIdx]) continue;
+            int x = minX + colIdx / sz;
+            int z = minZ + colIdx % sz;
+            if (!world.isChunkLoaded(new BlockPos(x, minY, z))) continue; // retry on a later pass
+            sampledCols[colIdx] = true;
+            sampledCount++;
+            sampleColumn(world, x, z);
+            if (!isComplete() && System.nanoTime() - t0 > budgetNanos) return false;
+        }
+        buildNanos += System.nanoTime() - t0;
+        return isComplete();
+    }
+
+    private void sampleColumn(ServerWorld world, int x, int z) {
+        for (int y = minY; y < minY + sy; y++) {
+            BlockPos feet = new BlockPos(x, y, z);
+            BlockState state = world.getBlockState(feet);
+            int idx = index(x, y, z);
+
+            if (state.getBlock() instanceof DoorPartBlock) {
+                cells[idx] |= F_DOOR;
+                doorCount++;
+                if (!doorKeys.containsKey(idx)) {
+                    // the block entity sits on the lower half of a double-tall door
+                    DoorBlockEntity be = world.getBlockEntity(feet) instanceof DoorBlockEntity d
+                            ? d
+                            : world.getBlockEntity(feet.down()) instanceof DoorBlockEntity u ? u : null;
+                    String keyName = be != null && be.getKeyName() != null ? be.getKeyName() : "";
+                    doorKeys.put(idx, keyName);
+                }
+                continue; // doors are portals; open/closed state is irrelevant here
+            }
+
+            BlockPos headPos = feet.up();
+            if (!world.getBlockState(headPos).getCollisionShape(world, headPos).isEmpty()) continue;
+
+            VoxelShape feetShape = state.getCollisionShape(world, feet);
+            boolean standPartial = !feetShape.isEmpty()
+                    && feetShape.getBoundingBox().maxY <= STANDABLE_MAX_Y;
+            if (!feetShape.isEmpty() && !standPartial) continue;
+
+            boolean stepSupport;
+            if (standPartial) {
+                stepSupport = true; // standing on a partial block inside this cell
+            } else {
+                BlockPos belowPos = feet.down();
+                BlockState below = world.getBlockState(belowPos);
+                if (below.isSideSolidFullSquare(world, belowPos, Direction.UP)) {
+                    stepSupport = false;
+                } else {
+                    stepSupport = isStepLike(world, belowPos, below);
+                    if (!stepSupport) continue; // floating over a pit / nothing below
+                }
+            }
+
+            byte flags = F_WALKABLE;
+            if (stepSupport) flags |= F_STEP;
+            if (isCorridor(world, x, y, z)) {
+                flags |= F_CORRIDOR;
+                corridorCount++;
+            }
+            if (hasFurnitureNeighbour(world, x, y, z)) flags |= F_FURNITURE;
+            cells[idx] = flags;
+            walkableCount++;
+        }
+    }
+    // ------------------------------------------------------------------ sampling helpers
+
+    private static boolean isStepLike(ServerWorld world, BlockPos pos, BlockState state) {
+        if (state.getBlock() instanceof StairsBlock) return true;
+        VoxelShape shape = state.getCollisionShape(world, pos);
+        if (shape.isEmpty()) return false;
+        double maxY = shape.getBoundingBox().maxY;
+        return maxY > 0 && maxY <= STEP_SUPPORT_MAX_Y;
+    }
+
+    /** tight hallway: solid-ish collision on two opposite sides */
+    private static boolean isCorridor(ServerWorld world, int x, int y, int z) {
+        boolean west = sideBlocked(world, x - 1, y, z);
+        boolean east = sideBlocked(world, x + 1, y, z);
+        boolean north = sideBlocked(world, x, y, z - 1);
+        boolean south = sideBlocked(world, x, y, z + 1);
+        return (west && east) || (north && south);
+    }
+
+    private static boolean sideBlocked(ServerWorld world, int x, int y, int z) {
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!world.isChunkLoaded(pos)) return false;
+        BlockState state = world.getBlockState(pos);
+        if (state.getBlock() instanceof DoorPartBlock) return false;
+        return !state.getCollisionShape(world, pos).isEmpty();
+    }
+
+    /** any of the 4 horizontal neighbours has collision at feet or head height */
+    private static boolean hasFurnitureNeighbour(ServerWorld world, int x, int y, int z) {
+        int[][] dirs = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        for (int[] d : dirs) {
+            BlockPos side = new BlockPos(x + d[0], y, z + d[1]);
+            BlockPos sideHead = side.up();
+            if (!world.isChunkLoaded(side)) continue;
+            BlockState s = world.getBlockState(side);
+            BlockState sh = world.getBlockState(sideHead);
+            if (!s.getCollisionShape(world, side).isEmpty()
+                    || !sh.getCollisionShape(world, sideHead).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    public int index(int x, int y, int z) {
+        return ((x - minX) * sy + (y - minY)) * sz + (z - minZ);
+    }
+
+    public boolean contains(int x, int y, int z) {
+        return x >= minX && x < minX + sx && y >= minY && y < minY + sy && z >= minZ && z < minZ + sz;
+    }
+
+    public boolean isSampled(int x, int z) {
+        if (x < minX || x >= minX + sx || z < minZ || z >= minZ + sz) return false;
+        return sampledCols[(x - minX) * sz + (z - minZ)];
+    }
+
+    public byte flagsAt(int x, int y, int z) {
+        if (!contains(x, y, z)) return 0;
+        return cells[index(x, y, z)];
+    }
+
+    public boolean isWalkable(int x, int y, int z) {
+        return (flagsAt(x, y, z) & (F_WALKABLE | F_DOOR)) != 0;
+    }
+
+    public boolean isDoor(int x, int y, int z) {
+        return (flagsAt(x, y, z) & F_DOOR) != 0;
+    }
+
+    public String doorKeyName(int x, int y, int z) {
+        return doorKeys.get(index(x, y, z));
+    }
+
+    public BlockPos posOf(int idx) {
+        int z = minZ + idx % sz;
+        int rest = idx / sz;
+        int y = minY + rest % sy;
+        int x = minX + rest / sy;
+        return new BlockPos(x, y, z);
+    }
+
+    public int cellCount() {
+        return cells.length;
+    }
+
+    /**
+     * Nearest walkable (or door) cell to {@code pos}: XZ rings, trying y, y−1, y+1.
+     * Returns {@code null} when nothing fits (goal off the train / unsampled).
+     */
+    public BlockPos nearestWalkable(BlockPos pos, int radius) {
+        for (int ring = 0; ring <= radius; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                    for (int yOff : new int[]{0, -1, 1}) {
+                        int x = pos.getX() + dx;
+                        int y = pos.getY() + yOff;
+                        int z = pos.getZ() + dz;
+                        if (isWalkable(x, y, z)) return new BlockPos(x, y, z);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------ debug
+
+    public record Stats(int minX, int minY, int minZ, int sx, int sy, int sz,
+                        int columnsTotal, int columnsSampled,
+                        int walkable, int doors, int corridors,
+                        boolean complete, long createdTick, long buildMs) {}
+
+    public Stats stats() {
+        return new Stats(minX, minY, minZ, sx, sy, sz,
+                sampledCols.length, sampledCount, walkableCount, doorCount, corridorCount,
+                isComplete(), createdTick, buildNanos / 1_000_000);
+    }
+
+    /**
+     * Top-down ASCII slice at absolute Y {@code y}: {@code .} walkable, {@code c} corridor,
+     * {@code f} furniture-adjacent, {@code S} step support, {@code D} door, {@code #} blocked,
+     * {@code ?} column not sampled yet, plus overlay markers for given positions.
+     */
+    public String ascii(int y, Map<BlockPos, Character> overlays) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "y=%d  x:%d..%d  z:%d..%d  sampled %.0f%%%n",
+                y, minX, minX + sx - 1, minZ, minZ + sz - 1, progress() * 100.0));
+        List<String> rows = new ArrayList<>();
+        for (int z = minZ; z < minZ + sz; z++) {
+            StringBuilder row = new StringBuilder();
+            for (int x = minX; x < minX + sx; x++) {
+                Character overlay = overlayAt(overlays, x, y, z);
+                if (overlay != null) {
+                    row.append(overlay);
+                } else if (!isSampled(x, z)) {
+                    row.append('?');
+                } else {
+                    byte flags = flagsAt(x, y, z);
+                    if ((flags & F_DOOR) != 0) row.append('D');
+                    else if ((flags & F_WALKABLE) == 0) row.append('#');
+                    else if ((flags & F_CORRIDOR) != 0) row.append('c');
+                    else if ((flags & F_FURNITURE) != 0) row.append('f');
+                    else if ((flags & F_STEP) != 0) row.append('S');
+                    else row.append('.');
+                }
+            }
+            rows.add(row.toString());
+        }
+        for (int i = 0; i < rows.size(); i++) {
+            sb.append(rows.get(i)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static Character overlayAt(Map<BlockPos, Character> overlays, int x, int y, int z) {
+        if (overlays == null) return null;
+        for (Map.Entry<BlockPos, Character> e : overlays.entrySet()) {
+            BlockPos p = e.getKey();
+            if (p.getX() == x && p.getZ() == z && Math.abs(p.getY() - y) <= 2) return e.getValue();
+        }
+        return null;
+    }
+}

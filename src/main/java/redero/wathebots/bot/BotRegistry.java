@@ -12,6 +12,8 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.GameMode;
 import net.minecraft.world.World;
+import redero.wathebots.nav.AsyncPathfinder;
+import redero.wathebots.nav.NavGridManager;
 
 import java.util.*;
 
@@ -316,6 +318,22 @@ public class BotRegistry {
                 byUuid.remove(controller.bot.getUuid());
                 botIt.remove();
                 LOGGER.info("[wathebots] pruned disconnected bot '{}'", controller.name);
+            }
+        }
+
+        // nav grid: incremental sampling while chunks load + drain finished async paths
+        try {
+            NavGridManager.tick(server);
+        } catch (Exception e) {
+            LOGGER.error("[wathebots] nav grid tick failed", e);
+        }
+        AsyncPathfinder.PathResult pathResult;
+        while ((pathResult = AsyncPathfinder.pollResult()) != null) {
+            BotController controller = byUuid.get(pathResult.botId());
+            if (controller != null) {
+                controller.onPathResult(pathResult);
+            } else {
+                AsyncPathfinder.markDrained(pathResult.botId());
             }
         }
 

@@ -8,11 +8,17 @@ import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.text.Text;
+import net.minecraft.util.math.BlockPos;
 import redero.wathebots.bot.BotController;
 import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
+import redero.wathebots.nav.AsyncPathfinder;
+import redero.wathebots.nav.NavGridManager;
+import redero.wathebots.nav.TrainNavGrid;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 import static net.minecraft.server.command.CommandManager.literal;
 
@@ -46,6 +52,11 @@ public final class BotsCommand {
                 .then(literal("memory")
                         .then(CommandManager.argument("name", StringArgumentType.word())
                                 .executes(BotsCommand::memory)))
+                .then(literal("nav")
+                        .executes(BotsCommand::navStats)
+                        .then(literal("rebuild").executes(BotsCommand::navRebuild))
+                        .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
+                                .executes(BotsCommand::navDump)))
                 .then(literal("reload").executes(BotsCommand::reload));
     }
 
@@ -145,6 +156,58 @@ public final class BotsCommand {
     private static int reload(CommandContext<ServerCommandSource> context) {
         BotConfig.load();
         context.getSource().sendFeedback(() -> Text.literal("Wathe Bots config reloaded."), false);
+        return 1;
+    }
+
+    private static int navStats(CommandContext<ServerCommandSource> context) {
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null) {
+            context.getSource().sendFeedback(() -> Text.literal("No nav grid yet (created on the first tick / round start)."), false);
+            return 0;
+        }
+        TrainNavGrid.Stats s = grid.stats();
+        AsyncPathfinder.Stats p = AsyncPathfinder.stats();
+        context.getSource().sendFeedback(() -> {
+            String sb = String.format(Locale.ROOT,
+                    "Nav grid: %dx%dx%d over x %d..%d, z %d..%d — sampled %d/%d columns (%.0f%%)%s\n"
+                            + "  walkable=%d doors=%d corridors=%d buildMs=%d\n"
+                            + "Pathfinder: requests=%d runs=%d skippedStale=%d avg=%dms max=%dms",
+                    s.sx(), s.sy(), s.sz(),
+                    s.minX(), s.minX() + s.sx() - 1, s.minZ(), s.minZ() + s.sz() - 1,
+                    s.columnsSampled(), s.columnsTotal(), grid.progress() * 100.0,
+                    s.complete() ? " COMPLETE" : "",
+                    s.walkable(), s.doors(), s.corridors(), s.buildMs(),
+                    p.requests(), p.runs(), p.skippedStale(), p.avgMs(), p.maxMs());
+            return Text.literal(sb);
+        }, false);
+        return 1;
+    }
+
+    private static int navRebuild(CommandContext<ServerCommandSource> context) {
+        NavGridManager.invalidate();
+        context.getSource().sendFeedback(() -> Text.literal("Nav grid invalidated — rebuilding from playArea on the next tick."), false);
+        return 1;
+    }
+
+    private static int navDump(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null) {
+            context.getSource().sendError(Text.literal("No nav grid yet (created on the first tick / round start)."));
+            return 0;
+        }
+        int y = IntegerArgumentType.getInteger(context, "y");
+        Map<BlockPos, Character> overlays = new LinkedHashMap<>();
+        char[] marks = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray();
+        int i = 0;
+        for (BotController controller : registry.all()) {
+            if (!controller.isAlive()) continue;
+            overlays.put(BlockPos.ofFloored(controller.bot.getPos()), marks[i % marks.length]);
+            i++;
+        }
+        String dump = grid.ascii(y, overlays);
+        context.getSource().sendFeedback(() -> Text.literal(dump), false);
         return 1;
     }
 

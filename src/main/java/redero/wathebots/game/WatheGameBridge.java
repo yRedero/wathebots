@@ -7,6 +7,7 @@ import dev.doctor4t.wathe.cca.GameWorldComponent;
 import net.minecraft.world.World;
 import redero.wathebots.bot.BotController;
 import redero.wathebots.bot.BotRegistry;
+import redero.wathebots.nav.NavGridManager;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
@@ -48,6 +49,8 @@ public final class WatheGameBridge {
     }
 
     private static void onFinishInitialize(World world, GameWorldComponent game) {
+        // the train template was just re-cloned into the play area → fresh grid snapshot
+        NavGridManager.onRoundStart();
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return;
         for (BotController controller : registry.all()) {

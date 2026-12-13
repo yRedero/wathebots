@@ -19,7 +19,10 @@ import net.minecraft.util.math.Vec3d;
 import redero.wathebots.config.BotConfig;
 import redero.wathebots.game.WatheActions;
 
+import java.util.List;
 import java.util.Optional;
+
+import static redero.wathebots.WatheBots.LOGGER;
 
 /**
  * Per-tick movement driver backed by Carpet's {@link EntityPlayerActionPack}.
@@ -39,6 +42,10 @@ public class Steering {
     private static final int BACKOFF_DURATION_TICKS = 14;
     private static final int DOOR_COOLDOWN_TICKS = 20;
     private static final double SEPARATION_RADIUS = 1.6;
+    private static final double WAYPOINT_REACH_SQ = 0.75 * 0.75;
+    private static final int WP_PROGRESS_WINDOW = 50;
+    private static final double WP_MIN_PROGRESS_SQ = 0.30 * 0.30;
+    private static final int WP_MAX_SKIPS = 3;
     private static final float WALK_TURN_SPEED = 7.5f;
     private static final float IDLE_TURN_SPEED = 4.0f;
     private static final float ALERT_TURN_SPEED = 11.0f;
@@ -62,6 +69,13 @@ public class Steering {
     private int doorCooldownTicks;
     private float backoffStrafe;
     private float feelerBias; // remembers left/right turn choice to avoid jitter
+
+    // Nav-grid path following (AsyncPathfinder waypoints; null = direct steering)
+    private List<BlockPos> waypoints;
+    private int wpIndex;
+    private int wpSkipStrikes;
+    private Vec3d wpProgressAnchor;
+    private int wpProgressTicks;
 
     public Steering(ServerPlayerEntity bot) {
         this.bot = bot;
@@ -89,6 +103,28 @@ public class Steering {
         this.stuckStrikes = 0;
         this.backoffTicks = 0;
         this.feelerBias = 0.0f;
+        clearWaypoints();
+    }
+
+    /** Install a nav-grid path; its waypoints temporarily override the direct target. */
+    public void setWaypoints(List<BlockPos> path) {
+        this.waypoints = path == null || path.isEmpty() ? null : List.copyOf(path);
+        this.wpIndex = 0;
+        this.wpSkipStrikes = 0;
+        this.wpProgressAnchor = null;
+        this.wpProgressTicks = 0;
+    }
+
+    public void clearWaypoints() {
+        this.waypoints = null;
+        this.wpIndex = 0;
+        this.wpSkipStrikes = 0;
+        this.wpProgressAnchor = null;
+        this.wpProgressTicks = 0;
+    }
+
+    public boolean hasWaypoints() {
+        return waypoints != null;
     }
 
     public void stop() {
@@ -99,6 +135,7 @@ public class Steering {
         this.backoffTicks = 0;
         this.yieldTicks = 0;
         this.feelerBias = 0.0f;
+        clearWaypoints();
         this.actionPack.setSprinting(false);
         this.actionPack.stopMovement();
     }
@@ -132,6 +169,46 @@ public class Steering {
         this.desiredYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
         this.desiredPitch = MathHelper.clamp((float) -Math.toDegrees(Math.atan2(dy, Math.max(0.001, horiz))), -60.0f, 60.0f);
         this.hasDesiredLook = true;
+    }
+
+    private boolean reachedWaypoint(int i) {
+        Vec3d wp = waypoints.get(i).toCenterPos();
+        double wdx = wp.x - bot.getX();
+        double wdz = wp.z - bot.getZ();
+        return wdx * wdx + wdz * wdz <= WAYPOINT_REACH_SQ;
+    }
+
+    /**
+     * Failsafe for path following: if the bot barely moves over a window of ticks
+     * while following a path, skip the stubborn waypoint; after too many skips,
+     * drop the path entirely and fall back to direct steering (where the regular
+     * stuck recovery takes over).
+     */
+    private void tickWaypointProgress() {
+        if (wpProgressAnchor == null) {
+            wpProgressAnchor = bot.getPos();
+            wpProgressTicks = 0;
+            return;
+        }
+        wpProgressTicks++;
+        if (wpProgressTicks < WP_PROGRESS_WINDOW) return;
+        wpProgressTicks = 0;
+        double ax = wpProgressAnchor.x;
+        double az = wpProgressAnchor.z;
+        double movedSq = (ax - bot.getX()) * (ax - bot.getX()) + (az - bot.getZ()) * (az - bot.getZ());
+        wpProgressAnchor = bot.getPos();
+        if (movedSq < WP_MIN_PROGRESS_SQ) {
+            wpSkipStrikes++;
+            LOGGER.info("[wathebots] {} skipping stubborn waypoint {}/{} on path (moved {} in {}t)",
+                    bot.getName().getString(), wpIndex + 1,
+                    waypoints == null ? 0 : waypoints.size(),
+                    String.format(java.util.Locale.ROOT, "%.2f", Math.sqrt(movedSq)), WP_PROGRESS_WINDOW);
+            if (waypoints == null || wpSkipStrikes >= WP_MAX_SKIPS || wpIndex >= waypoints.size() - 1) {
+                clearWaypoints();
+            } else {
+                wpIndex++;
+            }
+        }
     }
 
     private void applySmoothLook(float maxDegPerTick) {
@@ -185,11 +262,32 @@ public class Steering {
             return true;
         }
 
-        double dx = target.x - bot.getX();
-        double dz = target.z - bot.getZ();
+        // --- nav-grid waypoint following: the active waypoint temporarily becomes the goal ---
+        Vec3d goal = target;
+        boolean followingPath = false;
+        if (waypoints != null) {
+            if (wpIndex >= waypoints.size()) {
+                clearWaypoints();
+            } else {
+                followingPath = true;
+                while (wpIndex < waypoints.size() - 1 && reachedWaypoint(wpIndex)) wpIndex++;
+                goal = waypoints.get(wpIndex).toCenterPos();
+                if (wpIndex == waypoints.size() - 1 && reachedWaypoint(wpIndex)) {
+                    // final waypoint reached — hand back to the direct-target arrival logic
+                    clearWaypoints();
+                    goal = target;
+                    followingPath = false;
+                } else {
+                    tickWaypointProgress();
+                }
+            }
+        }
+
+        double dx = goal.x - bot.getX();
+        double dz = goal.z - bot.getZ();
         double horizDistSq = dx * dx + dz * dz;
 
-        if (horizDistSq <= ARRIVAL_DIST_SQ) {
+        if (!followingPath && horizDistSq <= ARRIVAL_DIST_SQ) {
             stop();
             return true;
         }
