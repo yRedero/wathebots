@@ -424,6 +424,23 @@ public class BotController {
             }
         }
 
+        // Urgent mood interrupt: if sanity drops below 0.55 while idle/wandering/sitting, go handle the task!
+        if (activityGoal == ActivityGoal.VISIT_CAR || activityGoal == ActivityGoal.LINGER || activityGoal == ActivityGoal.SIT_LOUNGE) {
+            if ((age + scanOffset) % 40 == 0) {
+                try {
+                    PlayerMoodComponent mc = PlayerMoodComponent.KEY.get(bot);
+                    if (mc.getMood() < 0.55f && !mc.tasks.isEmpty()) {
+                        if (seated && bot.hasVehicle()) {
+                            bot.stopRiding();
+                            seated = false;
+                            rememberSeatCooldown();
+                        }
+                        pickNextActivityGoal();
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
         switch (activityGoal) {
             case SIT_LOUNGE -> {
                 if (seated) {
@@ -527,7 +544,7 @@ public class BotController {
                 }
                 if (targetTaskPos == null) {
                     Optional<BlockPos> tray = NavTargets.findNearbyFoodOrDrinkTray(
-                            bot.getServerWorld(), bot.getBlockPos(), wantDrink, 18);
+                            bot.getServerWorld(), bot.getBlockPos(), wantDrink, 36);
                     if (tray.isPresent()) {
                         targetTaskPos = tray.get();
                         moveTo(targetTaskPos.toCenterPos(), false);
@@ -576,9 +593,9 @@ public class BotController {
                 if (targetTaskPos == null) {
                     ensureHomeDoorDiscovered();
                     BlockPos searchOrigin = homeDoorPos != null ? homeDoorPos : bot.getBlockPos();
-                    Optional<BlockPos> bed = NavTargets.findNearbyBed(bot.getServerWorld(), searchOrigin, 12);
+                    Optional<BlockPos> bed = NavTargets.findNearbyBed(bot.getServerWorld(), searchOrigin, 28);
                     if (bed.isEmpty() && homeDoorPos != null) {
-                        bed = NavTargets.findNearbyBed(bot.getServerWorld(), bot.getBlockPos(), 16);
+                        bed = NavTargets.findNearbyBed(bot.getServerWorld(), bot.getBlockPos(), 36);
                     }
                     if (bed.isPresent()) {
                         targetTaskPos = bed.get();
@@ -662,31 +679,35 @@ public class BotController {
             byte f = grid.flagsAt(bot.getBlockX(), bot.getBlockY(), bot.getBlockZ());
             inCorridor = (f & (TrainNavGrid.F_CORRIDOR | TrainNavGrid.F_DOOR)) != 0;
         }
-        // Mood-driven mission urge (low priority when mood is healthy; rises as mood drops)
+        // Mood-driven mission urge: check promptly when mood drops (never leave sanity tasks ignored!)
         try {
             PlayerMoodComponent moodComp = PlayerMoodComponent.KEY.get(bot);
             float mood = moodComp.getMood();
-            if (mood < 0.78f && !moodComp.tasks.isEmpty()) {
-                float urge = mood < 0.35f ? 0.85f : 0.42f;
+            if (mood < 0.90f && !moodComp.tasks.isEmpty()) {
+                float urge = mood < 0.55f ? 0.95f : 0.72f;
                 if (random.nextFloat() < urge) {
                     if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.OUTSIDE)) {
                         activityGoal = ActivityGoal.FRESH_AIR;
-                        pauseTicks = 10 + random.nextInt(20);
+                        pauseTicks = 5 + random.nextInt(12);
+                        logTaskStart("FRESH_AIR", mood);
                         return;
                     }
                     if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.DRINK)) {
                         activityGoal = ActivityGoal.DRINK;
-                        pauseTicks = 10 + random.nextInt(20);
+                        pauseTicks = 5 + random.nextInt(12);
+                        logTaskStart("DRINK", mood);
                         return;
                     }
                     if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.EAT)) {
                         activityGoal = ActivityGoal.EAT;
-                        pauseTicks = 10 + random.nextInt(20);
+                        pauseTicks = 5 + random.nextInt(12);
+                        logTaskStart("EAT", mood);
                         return;
                     }
                     if (moodComp.tasks.containsKey(PlayerMoodComponent.Task.SLEEP)) {
                         activityGoal = ActivityGoal.SLEEP;
-                        pauseTicks = 10 + random.nextInt(20);
+                        pauseTicks = 5 + random.nextInt(12);
+                        logTaskStart("SLEEP", mood);
                         return;
                     }
                 }
@@ -1321,6 +1342,16 @@ public class BotController {
                         0.4f));
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal("[talk] " + name + ": " + phrase);
+            for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
+            }
+        }
+    }
+
+    private void logTaskStart(String taskName, float mood) {
+        if (BotConfig.get().debugClues) {
+            net.minecraft.text.Text line = net.minecraft.text.Text.literal(
+                    String.format(java.util.Locale.ROOT, "[task] %s starting %s (mood=%.2f)", name, taskName, mood));
             for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
                 if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
             }

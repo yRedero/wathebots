@@ -15,13 +15,19 @@ import java.util.Deque;
 
 /**
  * Optional client-side entrypoint for Wathe Bots (P4b foundation).
- * Receives compact {@link SpeechPayloads.SpeechIntentPayload} packets from the server,
- * advertises client LLM/TTS capability, and renders lines locally using the fast
- * offline {@link SpeechTemplateRenderer} fallback.
+ * Receives compact {@link SpeechPayloads.SpeechIntentPayload} packets from the server
+ * and advertises client LLM/TTS capability.
+ *
+ * <p><b>Note:</b> {@link SpeechTemplateRenderer} is a <i>temporary fallback only</i>
+ * (used strictly for offline testing / timeout recovery when no distributed client-side
+ * LLM responds). Final player-facing speech will be generated dynamically from the
+ * structured {@link SpeechPayloads.SpeechIntentPayload} fields by the client LLM.</p>
  */
 public class WatheBotsClient implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-client");
     private static final Deque<String> RECENT_LINES = new ArrayDeque<>();
+    /** Temporary fallback toggle until distributed client-side LLM phrasing is plugged in. */
+    private static boolean useFallbackTemplates = true;
 
     @Override
     public void onInitializeClient() {
@@ -34,6 +40,7 @@ public class WatheBotsClient implements ClientModInitializer {
         });
 
         ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.SpeechIntentPayload.ID, (payload, ctx) -> {
+            if (!useFallbackTemplates) return; // Final version uses distributed client-side LLM phrasing
             String line = SpeechTemplateRenderer.render(payload);
             ctx.client().execute(() -> {
                 String formatted = "[" + payload.speakerName() + "] " + line;
