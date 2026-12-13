@@ -92,7 +92,8 @@ public class BotController {
 
     // Exterior roof-climb / ledge-ambush state machine
     private enum RoofPhase {
-        NONE, APPROACH_INSIDE, OPEN_DOOR, STEP_OUTSIDE, SLIDE_TO_LADDER, CLIMB_LADDER, STEP_ONTO_ROOF, AMBUSH_LEDGE
+        NONE, APPROACH_INSIDE, OPEN_DOOR, STEP_OUTSIDE, SLIDE_TO_LADDER, CLIMB_LADDER,
+        STEP_ONTO_ROOF, STEP_TO_GANGWAY, STEP_TO_CENTER, AMBUSH_LEDGE
     }
     private RoofPhase roofPhase = RoofPhase.NONE;
     private TrainNavGrid.RoofRoute roofRoute;
@@ -136,6 +137,7 @@ public class BotController {
             case SWAYING -> 0.34f;
         };
         this.steering.setGaitAmplitude(gaitAmp);
+        this.steering.setOnHallwayYield(this::onHallwayYield);
         this.scanOffset = Math.abs(bot.getUuid().hashCode()) % SIGHT_SCAN_INTERVAL;
         this.nextLobbyLookTick = 40 + random.nextInt(80);
     }
@@ -717,8 +719,9 @@ public class BotController {
         roofTimerTicks = 0;
         roofPhase = RoofPhase.APPROACH_INSIDE;
         moveTo(route.insideStand().toCenterPos(), false);
-        LOGGER.info("[wathebots] {} starting roof route: door={} outside={} ladder={} roof={} ambush={}",
-                name, route.doorPos(), route.outsideStand(), route.ladderBase(), route.roofStand(), ambushOnly);
+        LOGGER.info("[wathebots] {} starting roof route: door={} outside={} ladder={} gangway={} center={} ambush={}",
+                name, route.doorPos(), route.outsideStand(), route.ladderBase(),
+                route.roofGangway(), route.roofCenter(), ambushOnly);
         return true;
     }
 
@@ -779,14 +782,16 @@ public class BotController {
                 Vec3d insideTarget = roofRoute.insideStand().toCenterPos();
                 double dx = insideTarget.x - bot.getX();
                 double dz = insideTarget.z - bot.getZ();
-                if (dx * dx + dz * dz <= 1.2 * 1.2) {
+                if (dx * dx + dz * dz <= 1.3 * 1.3) {
                     steering.stop();
                     roofPhase = RoofPhase.OPEN_DOOR;
                     roofTimerTicks = 0;
                     return;
                 }
+                if (!steering.hasWaypoints() && roofTimerTicks % 50 == 1) {
+                    moveTo(insideTarget, false);
+                }
                 if (steering.tick()) {
-                    // Close enough or path finished — proceed to door check
                     steering.walkPreciselyTo(insideTarget, 0.7f);
                 }
             }
@@ -850,20 +855,42 @@ public class BotController {
                 steering.climbLadder(d);
             }
             case STEP_ONTO_ROOF -> {
-                Vec3d roofTarget = roofRoute.roofStand().toCenterPos();
-                double dx = roofTarget.x - bot.getX();
-                double dz = roofTarget.z - bot.getZ();
-                if (dx * dx + dz * dz <= 0.85 * 0.85) {
+                Vec3d edgeTarget = roofRoute.roofEdge().toCenterPos();
+                double dx = edgeTarget.x - bot.getX();
+                double dz = edgeTarget.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.75 * 0.75) {
+                    roofPhase = RoofPhase.STEP_TO_GANGWAY;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                steering.walkPreciselyTo(edgeTarget, 0.75f);
+            }
+            case STEP_TO_GANGWAY -> {
+                Vec3d gangwayTarget = roofRoute.roofGangway().toCenterPos();
+                double dx = gangwayTarget.x - bot.getX();
+                double dz = gangwayTarget.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.55 * 0.55) {
+                    roofPhase = RoofPhase.STEP_TO_CENTER;
+                    roofTimerTicks = 0;
+                    return;
+                }
+                steering.walkPreciselyTo(gangwayTarget, 0.70f);
+            }
+            case STEP_TO_CENTER -> {
+                Vec3d centerTarget = roofRoute.roofCenter().toCenterPos();
+                double dx = centerTarget.x - bot.getX();
+                double dz = centerTarget.z - bot.getZ();
+                if (dx * dx + dz * dz <= 0.75 * 0.75) {
                     steering.stop();
-                    LOGGER.info("[wathebots] {} REACHED ROOF at {}", name, bot.getBlockPos());
+                    LOGGER.info("[wathebots] {} REACHED ROOF CENTER at {}", name, bot.getBlockPos());
                     abortRoofRoute();
-                    // Hold position calmly on the roof instead of bolting straight off the edge
+                    // Hold position calmly on the wide center strip between the two roof bars
                     activityGoal = ActivityGoal.LINGER;
                     goalTimerTicks = 160;
                     pauseTicks = 80;
                     return;
                 }
-                steering.walkPreciselyTo(roofTarget, 0.75f);
+                steering.walkPreciselyTo(centerTarget, 0.75f);
             }
             case AMBUSH_LEDGE -> {
                 steering.holdStill();
@@ -932,8 +959,27 @@ public class BotController {
         if (personality.quirk == BotPersonality.Quirk.CALM) interest -= 0.25f;
         if (random.nextFloat() >= Math.min(0.95f, Math.max(0.1f, interest))) return;
 
-        // Always glance toward the sound smoothly
+        // Always glance toward the sound smoothly and log/share what we heard
         steering.face(pos);
+        long now = bot.getServerWorld().getTime();
+        String detail = "heard " + reason + " near x=" + (int) pos.x;
+        memory.addClue("HEARD_SOUND", reason, detail, now, loudness);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        bot.getUuidAsString(),
+                        name,
+                        loudness >= 0.9f ? "alert" : "curious",
+                        "HEARD_SOUND",
+                        reason,
+                        detail,
+                        loudness));
+        if (BotConfig.get().debugClues) {
+            net.minecraft.text.Text line = net.minecraft.text.Text.literal("[sound] " + name + ": " + detail);
+            for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
+            }
+        }
         // Curious/alert bots (not killers sneaking around) may walk over to inspect loud sounds
         if (!canUseRoof() && !seated && random.nextFloat() < (0.25f + personality.curiosity * 0.45f)) {
             moveTo(pos, false);
@@ -1152,6 +1198,28 @@ public class BotController {
             nextIdleLookTick = age + 55 + random.nextInt(95);
         } else {
             steering.tickIdleLook();
+        }
+    }
+
+    private void onHallwayYield() {
+        String[] phrases = {"Excuse me!", "Oh, go ahead.", "Tight hallway!", "After you."};
+        String phrase = phrases[random.nextInt(phrases.length)];
+        memory.addClue("HALLWAY_EXCUSE", name, phrase, bot.getServerWorld().getTime(), 0.4f);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        bot.getUuidAsString(),
+                        name,
+                        "casual",
+                        "HALLWAY_EXCUSE",
+                        name,
+                        phrase,
+                        0.4f));
+        if (BotConfig.get().debugClues) {
+            net.minecraft.text.Text line = net.minecraft.text.Text.literal("[talk] " + name + ": " + phrase);
+            for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
+            }
         }
     }
 

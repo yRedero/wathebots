@@ -74,6 +74,20 @@ public class InnocentBehavior implements RoleBehavior {
             return;
         }
 
+        // 1b. Notice and quietly report someone holding a killer-only contraband item (crowbar, lockpick, etc.)
+        Optional<ServerPlayerEntity> contrabandHolder = ctx.memory.nearestVisibleKillerItemHolder(bot);
+        if (contrabandHolder.isPresent() && contrabandHolder.get().distanceTo(bot) < fleeDist + 2.0) {
+            ServerPlayerEntity suspect = contrabandHolder.get();
+            String itemName = suspect.getMainHandStack().getItem().getName().getString();
+            BotReportBus.reportSighting(
+                    ctx,
+                    suspect.getUuid(),
+                    suspect.getName().getString(),
+                    "Hey, why does " + suspect.getName().getString() + " have a " + itemName + "?",
+                    0.78f,
+                    false);
+        }
+
         // 2. React to an unseen body (first check for a dropped revolver nearby to pick up!)
         var droppedGuns = bot.getServerWorld().getEntitiesByClass(
                 net.minecraft.entity.ItemEntity.class,

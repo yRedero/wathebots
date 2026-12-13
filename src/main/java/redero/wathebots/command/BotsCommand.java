@@ -220,12 +220,33 @@ public final class BotsCommand {
             context.getSource().sendError(Text.literal("No bot named '" + name + "'."));
             return 0;
         }
+        if (controller.role == null || !controller.role.canUseKiller()) {
+            context.getSource().sendError(Text.literal(
+                    controller.name + " is not a killer (only killers can buy a crowbar and use the roof route)."));
+            return 0;
+        }
+        var bot = controller.bot;
+        boolean hasCrowbar = redero.wathebots.game.WatheActions.hasItem(
+                bot, s -> s.isOf(dev.doctor4t.wathe.index.WatheItems.CROWBAR));
+        int balance = dev.doctor4t.wathe.cca.PlayerShopComponent.KEY.get(bot).balance;
+        if (!hasCrowbar) {
+            if (balance < 25) {
+                context.getSource().sendError(Text.literal(
+                        controller.name + " needs a crowbar to use the roof route (cost 25, balance " + balance + ")."));
+                return 0;
+            }
+            if (!redero.wathebots.game.WatheActions.tryBuy(bot, dev.doctor4t.wathe.index.WatheItems.CROWBAR)) {
+                context.getSource().sendError(Text.literal(
+                        controller.name + " failed to buy a crowbar (balance " + balance + ")."));
+                return 0;
+            }
+        }
         TrainNavGrid grid = NavGridManager.get();
         if (grid == null || !grid.isComplete()) {
             context.getSource().sendError(Text.literal("Nav grid not ready yet (start a round first)."));
             return 0;
         }
-        if (!controller.commandClimbRoof(true, ambush)) {
+        if (!controller.commandClimbRoof(false, ambush)) {
             context.getSource().sendError(Text.literal(
                     "No reachable door+ladder roof route found (ladders=" + grid.ladderBases().size() + ")."));
             return 0;
@@ -234,7 +255,7 @@ public final class BotsCommand {
         context.getSource().sendFeedback(() -> Text.literal(
                 controller.name + (ambush ? " ambushing outside door " : " climbing roof via door ")
                         + r.doorPos().toShortString() + " -> ladder " + r.ladderBase().toShortString()
-                        + " -> roof " + r.roofStand().toShortString()), false);
+                        + " -> center " + r.roofCenter().toShortString()), false);
         return 1;
     }
 

@@ -66,6 +66,8 @@ public class Steering {
     private int backoffTicks;
     private int yieldTicks;
     private float yieldStrafe;
+    private int hallwayPhraseCooldown;
+    private Runnable onHallwayYield;
     private int peaceSignTicks;
     private int headNodTicks;
     private int headShakeTicks;
@@ -150,6 +152,10 @@ public class Steering {
 
     public void setGaitAmplitude(float amp) {
         this.gaitAmplitude = amp;
+    }
+
+    public void setOnHallwayYield(Runnable callback) {
+        this.onHallwayYield = callback;
     }
 
     /** Set a smooth idle look angle (interpolated gradually each tick). */
@@ -333,6 +339,7 @@ public class Steering {
      */
     public boolean tick() {
         if (doorCooldownTicks > 0) doorCooldownTicks--;
+        if (hallwayPhraseCooldown > 0) hallwayPhraseCooldown--;
 
         // Tight-hallway yielding: step aside and press against the wall/doorway while another player passes
         if (yieldTicks > 0) {
@@ -573,6 +580,10 @@ public class Steering {
                 actionPack.setSprinting(false);
                 actionPack.setForward(0.0f);
                 actionPack.setStrafing(yieldStrafe);
+                if (onHallwayYield != null && hallwayPhraseCooldown == 0) {
+                    hallwayPhraseCooldown = 140;
+                    onHallwayYield.run();
+                }
                 return true;
             }
         }

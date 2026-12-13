@@ -234,6 +234,19 @@ public class BotMemory {
         return dpitch <= HALF_FOV_PITCH_DEG;
     }
 
+    /** True if {@code stack} is a killer-only contraband item. */
+    public static boolean isKillerItem(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return false;
+        return stack.isOf(WatheItems.KNIFE)
+                || stack.isOf(WatheItems.LOCKPICK)
+                || stack.isOf(WatheItems.CROWBAR)
+                || stack.isOf(WatheItems.GRENADE)
+                || stack.isOf(WatheItems.POISON_VIAL)
+                || stack.isOf(WatheItems.SCORPION)
+                || stack.isOf(WatheItems.BODY_BAG)
+                || stack.isOf(WatheItems.FIRECRACKER);
+    }
+
     /** Return the nearest currently-visible (on-screen + LOS) player holding a knife. */
     public Optional<ServerPlayerEntity> nearestVisibleKnifeHolder(ServerPlayerEntity observer) {
         ServerPlayerEntity best = null;
@@ -241,6 +254,24 @@ public class BotMemory {
         for (ServerPlayerEntity other : observer.getServerWorld().getPlayers()) {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
             if (!other.getMainHandStack().isOf(WatheItems.KNIFE)) continue;
+            double dSq = other.squaredDistanceTo(observer);
+            if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
+                    && isInFieldOfView(observer, other.getEyePos())
+                    && observer.canSee(other)) {
+                bestDistSq = dSq;
+                best = other;
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /** Return the nearest currently-visible player holding any killer-only contraband item. */
+    public Optional<ServerPlayerEntity> nearestVisibleKillerItemHolder(ServerPlayerEntity observer) {
+        ServerPlayerEntity best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (ServerPlayerEntity other : observer.getServerWorld().getPlayers()) {
+            if (other == observer || !other.isAlive() || other.isSpectator()) continue;
+            if (!isKillerItem(other.getMainHandStack())) continue;
             double dSq = other.squaredDistanceTo(observer);
             if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
                     && isInFieldOfView(observer, other.getEyePos())
@@ -272,10 +303,11 @@ public class BotMemory {
 
             ItemStack main = other.getMainHandStack();
             boolean knife = main.isOf(WatheItems.KNIFE);
+            boolean otherKillerItem = !knife && isKillerItem(main);
             boolean gun = main.isIn(WatheItemTags.GUNS);
 
             // Item psychosis at low mood: brief false knife glimpse (~1.5% per scan)
-            if (!knife && lowMoodPsychosis && observer.getRandom().nextFloat() < 0.015f) {
+            if (!knife && !otherKillerItem && lowMoodPsychosis && observer.getRandom().nextFloat() < 0.015f) {
                 reportSuspicion(other.getUuid(), "hallucination", 0.45f, now + 20L * 10L);
             }
 
@@ -286,6 +318,13 @@ public class BotMemory {
                 addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.7f);
                 adjustTrust(other.getUuid(), -0.65f);
+                cleanSightings.remove(other.getUuid());
+            } else if (otherKillerItem) {
+                String itemName = main.getItem().getName().getString();
+                reportSuspicion(other.getUuid(), "saw_killer_item", 0.85f, now + SUSPECT_TTL_TICKS);
+                addClue("SAW_KILLER_ITEM", other.getName().getString(), itemName, now, 0.85f);
+                penalizeCredibility(other.getUuid(), 0.55f);
+                adjustTrust(other.getUuid(), -0.50f);
                 cleanSightings.remove(other.getUuid());
             } else {
                 cleanSightings.merge(other.getUuid(), 1, Integer::sum);

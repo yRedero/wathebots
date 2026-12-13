@@ -74,14 +74,16 @@ public final class TrainNavGrid {
     private final int sx, sy, sz;
     private final byte[] cells;
     private final boolean[] sampledCols; // sx*sz, raster over (x, z)
-    /** Verified exterior route from vestibule door → outside platform → ladder → roof. */
+    /** Verified exterior route from vestibule door → outside bar → ladder → roof edge → gangway → center strip. */
     public record RoofRoute(
             BlockPos insideStand,
             BlockPos doorPos,
             BlockPos outsideStand,
             BlockPos ladderBase,
             Direction towardWall,
-            BlockPos roofStand,
+            BlockPos roofEdge,
+            BlockPos roofGangway,
+            BlockPos roofCenter,
             int roofTargetY
     ) {}
 
@@ -389,26 +391,26 @@ public final class TrainNavGrid {
                 topY++;
             }
             int roofTargetY = topY + 2;
-            BlockPos roofStand = null;
-            for (int inward = 1; inward <= 3; inward++) {
-                for (int dy : new int[]{0, 1, -1}) {
-                    BlockPos p = new BlockPos(ladder.getX(), roofTargetY + dy, ladder.getZ()).offset(towardWall, inward);
-                    if (contains(p.getX(), p.getY(), p.getZ()) && isWalkable(p.getX(), p.getY(), p.getZ())) {
-                        roofStand = p;
-                        roofTargetY = p.getY();
+            BlockPos roofEdge = new BlockPos(ladder.getX(), roofTargetY, ladder.getZ()).offset(towardWall, 1);
+            // Walk across the clear gangway x (same x as door) into the wide center strip (avoiding iron_trapdoor + stainless_steel_branch!)
+            BlockPos roofGangway = new BlockPos(doorPos.getX(), roofTargetY, doorPos.getZ());
+            BlockPos roofCenter = new BlockPos(doorPos.getX(), roofTargetY, doorPos.getZ()).offset(towardWall, 3);
+            if (contains(roofCenter.getX(), roofCenter.getY(), roofCenter.getZ())
+                    && !isWalkable(roofCenter.getX(), roofCenter.getY(), roofCenter.getZ())) {
+                for (int dy : new int[]{1, -1}) {
+                    BlockPos alt = roofCenter.up(dy);
+                    if (contains(alt.getX(), alt.getY(), alt.getZ()) && isWalkable(alt.getX(), alt.getY(), alt.getZ())) {
+                        roofCenter = alt;
                         break;
                     }
                 }
-                if (roofStand != null) break;
-            }
-            if (roofStand == null) {
-                roofStand = new BlockPos(ladder.getX(), topY + 2, ladder.getZ()).offset(towardWall, 2);
             }
 
             double dSq = doorPos.getSquaredDistance(from);
             if (dSq < bestDistSq) {
                 bestDistSq = dSq;
-                best = new RoofRoute(insideStand, doorPos, outsideStand, ladder, towardWall, roofStand, roofTargetY);
+                best = new RoofRoute(insideStand, doorPos, outsideStand, ladder, towardWall,
+                        roofEdge, roofGangway, roofCenter, roofTargetY);
             }
         }
         return best;
