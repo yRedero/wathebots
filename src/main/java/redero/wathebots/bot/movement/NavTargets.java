@@ -119,9 +119,18 @@ public final class NavTargets {
      * @param exclude seat to ignore (the one the bot just left — re-sit loop guard), may be {@code null}
      */
     public static Optional<BlockPos> findNearbySeat(ServerWorld world, ServerPlayerEntity bot, int radius, Random random, BlockPos exclude) {
+        return findNearbySeat(world, bot, radius, random, exclude, 0.5f);
+    }
+
+    /**
+     * Group-aware seat selection: social bots prefer seats near other players (1.5–6b)
+     * so they naturally sit together in bars and lounges; low-socialness bots/killers
+     * pick quieter seats.
+     */
+    public static Optional<BlockPos> findNearbySeat(ServerWorld world, ServerPlayerEntity bot, int radius, Random random, BlockPos exclude, float socialness) {
         BlockPos origin = bot.getBlockPos();
         BlockPos best = null;
-        int seen = 0;
+        double bestScore = -Double.MAX_VALUE;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
                 for (int dy = -1; dy <= 1; dy++) {
@@ -134,9 +143,20 @@ public final class NavTargets {
                     boolean occupied = !world.getEntitiesByClass(
                             SeatEntity.class, Box.of(pos.toCenterPos(), 1.0, 1.0, 1.0), Entity::isAlive).isEmpty();
                     if (occupied) continue;
-                    // Reservoir sampling so bots pick different seats instead of all rushing one
-                    seen++;
-                    if (random.nextInt(seen) == 0) {
+
+                    int nearby = 0;
+                    for (ServerPlayerEntity other : world.getPlayers()) {
+                        if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                        double dSq = other.squaredDistanceTo(pos.toCenterPos());
+                        if (dSq >= 1.5 * 1.5 && dSq <= 6.0 * 6.0) {
+                            nearby++;
+                        }
+                    }
+                    double score = (nearby * (socialness - 0.25) * 1.5)
+                            - (Math.sqrt(dx * dx + dz * dz) * 0.15)
+                            + random.nextDouble() * 1.25;
+                    if (score > bestScore) {
+                        bestScore = score;
                         best = pos;
                     }
                 }

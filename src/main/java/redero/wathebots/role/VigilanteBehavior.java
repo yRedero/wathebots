@@ -44,7 +44,12 @@ public class VigilanteBehavior implements RoleBehavior {
                 ctx.steering.stop();
                 ctx.steering.face(suspect.getEyePos());
                 if (aimTicks <= 0) {
-                    aimTicks = ctx.personality.reactionDelayTicks(ctx.random, 14, 34);
+                    int base = ctx.personality.reactionDelayTicks(ctx.random, 14, 34);
+                    // Faster reflex showdown when already tense in a 1-on-1 isolation stand-off
+                    if (suspect.getUuid().equals(ctx.tenseWithUuid)) {
+                        base = Math.max(6, Math.round(base * 0.65f));
+                    }
+                    aimTicks = base;
                 } else {
                     aimTicks--;
                     if (aimTicks == 0) {
@@ -63,6 +68,10 @@ public class VigilanteBehavior implements RoleBehavior {
         }
 
         aimTicks = 0;
+        // Keep revolver holstered when not actively aiming at a suspect
+        if (bot.getMainHandStack().isIn(WatheItemTags.GUNS)) {
+            WatheActions.selectEmptyHand(bot);
+        }
         fallback.tick(ctx);
     }
 

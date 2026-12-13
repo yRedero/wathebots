@@ -36,6 +36,23 @@ public final class WatheActions {
 
     private WatheActions() {}
 
+    /** Select the first empty hotbar slot (0..8), falling back to any non-weapon/non-key slot. */
+    public static int selectEmptyHand(ServerPlayerEntity bot) {
+        PlayerInventory inv = bot.getInventory();
+        for (int slot = 0; slot < 9; slot++) {
+            if (inv.getStack(slot).isEmpty()) {
+                inv.selectedSlot = slot;
+                return slot;
+            }
+        }
+        return selectHotbarSlot(bot, stack ->
+                !stack.isOf(WatheItems.KNIFE)
+                        && !stack.isIn(WatheItemTags.GUNS)
+                        && !stack.isOf(WatheItems.KEY)
+                        && !stack.isOf(WatheItems.CROWBAR)
+                        && !stack.isOf(WatheItems.LOCKPICK));
+    }
+
     /** Select the first hotbar slot matching {@code predicate}, or -1 if absent. */
     public static int selectHotbarSlot(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
         PlayerInventory inv = bot.getInventory();

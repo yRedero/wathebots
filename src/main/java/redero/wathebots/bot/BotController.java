@@ -28,10 +28,13 @@ import redero.wathebots.role.KillerBehavior;
 import redero.wathebots.role.RoleBehavior;
 import redero.wathebots.role.VigilanteBehavior;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
@@ -92,6 +95,15 @@ public class BotController {
     private int buriedSamples;
     private Vec3d lastSafePos;
 
+    // Peace-sign mirroring (crouch-spam detection for nearby players)
+    private final Map<UUID, Boolean> lastSneakState = new HashMap<>();
+    private final Map<UUID, Integer> sneakTapCount = new HashMap<>();
+    private final Map<UUID, Integer> sneakTapWindow = new HashMap<>();
+    private final Map<UUID, Integer> greetingCooldown = new HashMap<>();
+
+    // 1-on-1 isolation unease (alone with just 1 other alive player in FOV)
+    public UUID tenseWithUuid;
+
     public BotController(EntityPlayerMPFake bot) {
         this.bot = bot;
         this.name = bot.getName().getString();
@@ -119,8 +131,14 @@ public class BotController {
         this.seated = false;
         this.navGoal = null;
         this.buriedSamples = 0;
+        this.lastSneakState.clear();
+        this.sneakTapCount.clear();
+        this.sneakTapWindow.clear();
+        this.greetingCooldown.clear();
+        this.tenseWithUuid = null;
         AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
+        redero.wathebots.game.WatheActions.selectEmptyHand(bot);
         // stagger first move so all bots don't bolt on the exact same tick
         this.pauseTicks = 20 + random.nextInt(60);
 
@@ -250,6 +268,11 @@ public class BotController {
         // Periodic LOS perception scan (staggered across bots)
         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
             memory.scan(bot, bot.getServerWorld().getTime());
+            updateIsolationAlert();
+        }
+        // Instant crouch-spam greeting mirroring (every 4 ticks)
+        if ((age + scanOffset) % 4 == 0) {
+            tickPeaceSignMirror();
         }
 
         if (behavior != null) {
@@ -257,6 +280,56 @@ public class BotController {
         } else {
             tickWander(random.nextFloat() < 0.35f);
         }
+    }
+
+    /** Mirror a player who crouches 2+ times at us within FOV (works even while seated). */
+    private void tickPeaceSignMirror() {
+        long now = bot.getServerWorld().getTime();
+        greetingCooldown.entrySet().removeIf(e -> e.getValue() <= age);
+        sneakTapWindow.entrySet().removeIf(e -> {
+            if (e.getValue() <= age) {
+                sneakTapCount.remove(e.getKey());
+                return true;
+            }
+            return false;
+        });
+
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(bot) > 6.5 * 6.5) continue;
+            UUID id = other.getUuid();
+            boolean sneaking = other.isSneaking();
+            boolean was = lastSneakState.getOrDefault(id, false);
+            lastSneakState.put(id, sneaking);
+
+            if (sneaking && !was && BotMemory.isInFieldOfView(bot, other.getEyePos())) {
+                if (greetingCooldown.containsKey(id)) continue;
+                int count = sneakTapCount.getOrDefault(id, 0) + 1;
+                sneakTapCount.put(id, count);
+                sneakTapWindow.put(id, age + 35);
+                if (count >= 2 && !memory.isSuspectedKiller(id, now)) {
+                    steering.face(other.getEyePos());
+                    steering.triggerPeaceSign();
+                    greetingCooldown.put(id, age + 140);
+                    sneakTapCount.remove(id);
+                }
+            }
+        }
+    }
+
+    /** Track when we're alone with just 1 other alive player nearby (heightens alertness). */
+    private void updateIsolationAlert() {
+        UUID only = null;
+        int count = 0;
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(bot) <= 12.0 * 12.0 && BotMemory.isInFieldOfView(bot, other.getEyePos())) {
+                only = other.getUuid();
+                count++;
+                if (count > 1) break;
+            }
+        }
+        tenseWithUuid = (count == 1) ? only : null;
     }
 
     /**
@@ -295,7 +368,8 @@ public class BotController {
                 }
                 if (targetSeat == null) {
                     BlockPos exclude = seatCooldownTicks > 0 ? lastSeatPos : null;
-                    Optional<BlockPos> seat = NavTargets.findNearbySeat(bot.getServerWorld(), bot, 7, random, exclude);
+                    float social = canUseRoof() ? Math.min(0.4f, personality.socialness) : personality.socialness;
+                    Optional<BlockPos> seat = NavTargets.findNearbySeat(bot.getServerWorld(), bot, 7, random, exclude, social);
                     if (seat.isPresent()) {
                         targetSeat = seat.get();
                         moveTo(targetSeat.toCenterPos(), false);
