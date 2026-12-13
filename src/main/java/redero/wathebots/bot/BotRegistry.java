@@ -24,7 +24,7 @@ import static redero.wathebots.WatheBots.LOGGER;
  * async spawn, removal, and the per-tick brain dispatch.
  */
 public class BotRegistry {
-    private static final int SPAWN_TIMEOUT_TICKS = 200;
+    private static final int SPAWN_TIMEOUT_TICKS = 600;
     /** how long a spawn request waits for its target chunk before spawning as-is */
     private static final int CHUNK_WAIT_TICKS = 100;
 
@@ -37,6 +37,10 @@ public class BotRegistry {
     private final Map<String, SpawnRequest> pendingSpawns = new LinkedHashMap<>();
     /** scatter/jitter randomness (Yarn's world Random does not extend java.util.Random) */
     private final Random random = new Random();
+    /** Rotate through name pools so consecutive fills don't keep spawning the same people */
+    private final Set<String> recentlyUsedNames = new HashSet<>();
+    /** Throttle createFake calls (prevents Mojang profile-fetch bursts kicking players at 30+ bots) */
+    private int nextCreateTick;
 
     public BotRegistry(MinecraftServer server) {
         this.server = server;
@@ -92,7 +96,7 @@ public class BotRegistry {
     private static final class SpawnRequest {
         final String displayName;
         final SpawnPoint point;
-        final int requestedAt;
+        int requestedAt;
         boolean created;
 
         SpawnRequest(String displayName, SpawnPoint point, int requestedAt) {
@@ -141,12 +145,25 @@ public class BotRegistry {
     }
 
     private int fillFromPool(List<String> sourcePool, int count) {
-        List<String> pool = new ArrayList<>(sourcePool);
-        Collections.shuffle(pool, random);
+        List<String> fresh = new ArrayList<>();
+        for (String n : sourcePool) {
+            if (!recentlyUsedNames.contains(n.toLowerCase(Locale.ROOT))) {
+                fresh.add(n);
+            }
+        }
+        if (fresh.size() < count) {
+            // Pool exhausted — reset rotation and draw from the full pool
+            recentlyUsedNames.clear();
+            fresh = new ArrayList<>(sourcePool);
+        }
+        Collections.shuffle(fresh, random);
         int spawned = 0;
-        for (String name : pool) {
+        for (String name : fresh) {
             if (spawned >= count) break;
-            if (spawn(name, randomSpawnPoint())) spawned++;
+            if (spawn(name, randomSpawnPoint())) {
+                recentlyUsedNames.add(name.toLowerCase(Locale.ROOT));
+                spawned++;
+            }
         }
         return spawned;
     }
@@ -288,6 +305,7 @@ public class BotRegistry {
         // resolve pending spawns in two stages: first wait for the target chunk and
         // call createFake (carpet then places the player a few ticks later via its
         // async profile callback), then watch for the fake player to come online
+        int createdThisTick = 0;
         Iterator<Map.Entry<String, SpawnRequest>> it = pendingSpawns.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, SpawnRequest> entry = it.next();
@@ -295,6 +313,10 @@ public class BotRegistry {
             SpawnRequest request = entry.getValue();
             int age = now - request.requestedAt;
             if (!request.created) {
+                // Stagger createFake calls (1 every 6 ticks) so 30+ real-name bots never burst-kick players
+                if (now < nextCreateTick || createdThisTick >= 1) {
+                    continue;
+                }
                 ServerWorld overworld = server.getOverworld();
                 Vec3d wanted = request.point.position();
                 // kick the async chunk load for the 3x3 chunk neighborhood around the target
@@ -319,6 +341,9 @@ public class BotRegistry {
                         continue;
                     }
                     request.created = true;
+                    request.requestedAt = now;
+                    createdThisTick++;
+                    nextCreateTick = now + 6;
                     LOGGER.info("[wathebots] spawning bot '{}' at {}{}", name, pos,
                             spot.isPresent() ? "" : " (no standing spot found, spawning as-is)");
                 }

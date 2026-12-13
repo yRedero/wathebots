@@ -281,6 +281,15 @@ public class BotController {
             tickPeaceSignMirror();
         }
 
+        // If an innocent picks up a dropped revolver, step up into VigilanteBehavior!
+        if (behavior instanceof InnocentBehavior
+                && redero.wathebots.game.WatheActions.hasItem(bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))) {
+            behavior.onStop(this);
+            behavior = new VigilanteBehavior();
+            behavior.onStart(this);
+            LOGGER.info("[wathebots] {} picked up a gun and switched to VigilanteBehavior", name);
+        }
+
         if (behavior != null) {
             behavior.tick(this);
         } else {

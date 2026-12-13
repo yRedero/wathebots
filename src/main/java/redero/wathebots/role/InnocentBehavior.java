@@ -68,7 +68,21 @@ public class InnocentBehavior implements RoleBehavior {
             return;
         }
 
-        // 2. React to an unseen body
+        // 2. React to an unseen body (first check for a dropped revolver nearby to pick up!)
+        var droppedGuns = bot.getServerWorld().getEntitiesByClass(
+                net.minecraft.entity.ItemEntity.class,
+                bot.getBoundingBox().expand(10.0),
+                item -> !item.isRemoved() && item.getStack().isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS));
+        if (!droppedGuns.isEmpty() && !redero.wathebots.game.WatheActions.hasItem(
+                bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))) {
+            var gunItem = droppedGuns.get(0);
+            if (redero.wathebots.bot.BotMemory.isInFieldOfView(bot, gunItem.getPos()) && bot.canSee(gunItem)) {
+                ctx.moveTo(gunItem.getPos(), true);
+                ctx.steering.tick();
+                return;
+            }
+        }
+
         if (inspectingBody != null) {
             if (inspectingBody.isRemoved()) {
                 inspectingBody = null;

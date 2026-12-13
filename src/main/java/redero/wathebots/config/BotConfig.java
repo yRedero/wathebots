@@ -35,7 +35,14 @@ public class BotConfig {
             "GoodTimesWithScar", "PearlescentMoon", "GeminiTay", "Smallishbeans", "SolidarityGaming",
             "ImpulseSV", "Tango", "Skizzleman", "Zedaph", "Keralis", "Welsknight", "cubfan135",
             "FalseSymmetry", "ZombieCleo", "Stressmonster101", "Rendog", "iJevin", "VintageBeef",
-            "Hypnotizd", "xBCrafted", "JoeHills", "CaptainSparklez", "AntVenom", "Ilmango", "gnembon"
+            "Hypnotizd", "xBCrafted", "JoeHills", "CaptainSparklez", "AntVenom", "Ilmango", "gnembon",
+            "Technoblade", "Philza", "WilburSoot", "TommyInnit", "Tubbo", "Ranboo", "Fundy",
+            "Nihachu", "Hannahxxrose", "Purpled", "Punz", "Sapnap", "GeorgeNotFound", "BadBoyHalo",
+            "Skeppy", "DanTDM", "Stampylonghead", "LDShadowLady", "InTheLittleWood", "ScottSmajor",
+            "Shubble", "MythicalSausage", "fWhip", "Pixlriffs", "JoeyGraceffa", "KatherineElizabeth",
+            "fruitberries", "Illumina", "Couriway", "Feinberg", "Hbomb94", "Krtzyy", "PeteZahHutt",
+            "Quig", "Seapeekay", "TapL", "Wisp", "Bitzel", "Slimecicle", "JSchlatt", "ConnorEatsPants",
+            "Foolish_Gamers", "Sam", "Awesamdude", "Eret", "JackManifoldTV", "Puffy", "KarlJacobs"
     );
     public int defaultFillCount = 8;
     /** how far (blocks) bots scatter inside the ready area */

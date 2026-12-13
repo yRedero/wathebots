@@ -322,21 +322,40 @@ public final class TrainNavGrid {
         return best;
     }
 
-    /** Find the nearest {@link #F_ROOF} walkable cell to {@code from} (for roof routing & /wathebots roof). */
+    /**
+     * Find the nearest {@link #F_ROOF} cell reachable in the same connected component
+     * as {@code from} (via ladders/stairs). Falls back to the nearest exterior vestibule
+     * door ({@code z=-539/-533} style side door) when no roof path is open yet.
+     */
     public BlockPos nearestRoofFrom(BlockPos from) {
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
+        BlockPos start = nearestWalkable(from, 3);
+        int myComp = start != null ? componentAt(start) : 0;
+
+        BlockPos bestReachable = null;
+        double bestReachableSq = Double.MAX_VALUE;
+        BlockPos bestDoor = null;
+        double bestDoorSq = Double.MAX_VALUE;
+
         for (int idx = 0; idx < cells.length; idx++) {
             byte f = cells[idx];
-            if ((f & F_WALKABLE) == 0 || (f & F_ROOF) == 0) continue;
             BlockPos p = posOf(idx);
             double dSq = p.getSquaredDistance(from);
-            if (dSq < bestDistSq) {
-                bestDistSq = dSq;
-                best = p;
+            if ((f & F_WALKABLE) != 0 && (f & F_ROOF) != 0) {
+                if (myComp != 0 && components != null && components[idx] == myComp && dSq < bestReachableSq) {
+                    bestReachableSq = dSq;
+                    bestReachable = p;
+                }
+            } else if ((f & F_DOOR) != 0 && myComp != 0 && components != null && components[idx] == myComp) {
+                // Prefer exterior vestibule side doors (where ladders sit)
+                if (p.getZ() <= minZ + 12 || p.getZ() >= minZ + sz - 13) {
+                    if (dSq < bestDoorSq) {
+                        bestDoorSq = dSq;
+                        bestDoor = p;
+                    }
+                }
             }
         }
-        return best;
+        return bestReachable != null ? bestReachable : bestDoor;
     }
 
     private void sampleColumn(ServerWorld world, int x, int z) {
