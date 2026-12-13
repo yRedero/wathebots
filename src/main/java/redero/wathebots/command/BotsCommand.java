@@ -78,6 +78,16 @@ public final class BotsCommand {
                         .executes(ctx -> debugCluesCmd(ctx, null))
                         .then(literal("on").executes(ctx -> debugCluesCmd(ctx, true)))
                         .then(literal("off").executes(ctx -> debugCluesCmd(ctx, false))))
+                .then(literal("speech")
+                        .then(literal("status").executes(BotsCommand::speechStatusCmd)))
+                .then(literal("say")
+                        .then(CommandManager.argument("name", StringArgumentType.word())
+                                .then(CommandManager.argument("prompt", StringArgumentType.greedyString())
+                                        .executes(BotsCommand::sayCmd))))
+                .then(literal("hear")
+                        .then(CommandManager.argument("name", StringArgumentType.word())
+                                .then(CommandManager.argument("text", StringArgumentType.greedyString())
+                                        .executes(BotsCommand::hearCmd))))
                 .then(literal("nav")
                         .executes(BotsCommand::navStats)
                         .then(literal("rebuild").executes(BotsCommand::navRebuild))
@@ -273,6 +283,48 @@ public final class BotsCommand {
         cfg.debugClues = value != null ? value : !cfg.debugClues;
         BotConfig.save();
         context.getSource().sendFeedback(() -> Text.literal("debugClues = " + cfg.debugClues), false);
+        return 1;
+    }
+
+    private static int speechStatusCmd(CommandContext<ServerCommandSource> context) {
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Speech: " + redero.wathebots.speech.SpeechCoordinator.status()), false);
+        return 1;
+    }
+
+    private static int sayCmd(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        String name = StringArgumentType.getString(context, "name");
+        BotController controller = registry.byName(name);
+        if (controller == null) {
+            context.getSource().sendError(Text.literal("No bot named '" + name + "'."));
+            return 0;
+        }
+        String prompt = StringArgumentType.getString(context, "prompt");
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                controller, "casual", "MANUAL_SAY", name, prompt, prompt, 28.0f, true);
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Queued LLM speech job for " + controller.name + " (" + redero.wathebots.speech.SpeechCoordinator.status() + ")"), false);
+        return 1;
+    }
+
+    private static int hearCmd(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        String name = StringArgumentType.getString(context, "name");
+        BotController controller = registry.byName(name);
+        net.minecraft.server.network.ServerPlayerEntity speaker = controller != null
+                ? controller.bot
+                : context.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (speaker == null) {
+            context.getSource().sendError(Text.literal("No player/bot named '" + name + "'."));
+            return 0;
+        }
+        String text = StringArgumentType.getString(context, "text");
+        redero.wathebots.speech.SpeechNlu.onPlayerSpeech(speaker, text, false);
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Simulated STT from " + speaker.getName().getString() + ": \"" + text + "\""), false);
         return 1;
     }
 

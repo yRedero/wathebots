@@ -62,6 +62,16 @@ public class BotConfig {
     /** automatically move bots back into readyArea after a round ends */
     public boolean autoReboardLobby = true;
 
+    // --- P4b distributed speech ---
+    /** Language passed to client LLM workers (e.g. "en", "de"). */
+    public String speechLanguage = "en";
+    /** Ticks before an unanswered client LLM job expires (80 = 4s). */
+    public int speechLlmTimeoutTicks = 80;
+    /** Maximum concurrent in-flight LLM jobs across all connected clients. */
+    public int speechMaxConcurrentJobs = 4;
+    /** When true, bots only speak when a client LLM worker generates the line (no template fallback). */
+    public boolean speechRequireLlm = true;
+
     public static BotConfig get() {
         if (instance == null) load();
         return instance;

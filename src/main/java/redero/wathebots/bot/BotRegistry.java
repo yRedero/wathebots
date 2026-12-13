@@ -301,6 +301,7 @@ public class BotRegistry {
 
     public void tick() {
         int now = (int) server.getOverworld().getTime();
+        redero.wathebots.speech.SpeechCoordinator.tick(now);
 
         // resolve pending spawns in two stages: first wait for the target chunk and
         // call createFake (carpet then places the player a few ticks later via its

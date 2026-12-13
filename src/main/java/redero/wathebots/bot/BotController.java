@@ -1038,16 +1038,9 @@ public class BotController {
         long now = bot.getServerWorld().getTime();
         String detail = "heard " + reason + " near x=" + (int) pos.x;
         memory.addClue("HEARD_SOUND", reason, detail, now, loudness);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        bot.getUuidAsString(),
-                        name,
-                        loudness >= 0.9f ? "alert" : "curious",
-                        "HEARD_SOUND",
-                        reason,
-                        detail,
-                        loudness));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                this, loudness >= 0.9f ? "alert" : "curious", "HEARD_SOUND",
+                reason, detail, null, 24.0f, loudness >= 0.9f);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal("[sound] " + name + ": " + detail);
             for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
@@ -1246,16 +1239,8 @@ public class BotController {
                     String otherName = other.getName().getString();
                     String detail = seated ? "chatting while seated" : "small talk";
                     memory.addClue("SMALL_TALK", otherName, detail, bot.getServerWorld().getTime(), 0.5f);
-                    redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
-                            new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                                    UUID.randomUUID().toString(),
-                                    bot.getUuidAsString(),
-                                    name,
-                                    "casual",
-                                    "SMALL_TALK",
-                                    otherName,
-                                    detail,
-                                    0.5f));
+                    redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                            this, "casual", "SMALL_TALK", otherName, detail, null, 14.0f, false);
                     if (BotConfig.get().debugClues) {
                         net.minecraft.text.Text line = net.minecraft.text.Text.literal(
                                 "[talk] " + name + " -> " + otherName + " (" + detail + ")");
@@ -1303,16 +1288,9 @@ public class BotController {
         doorCuriosityCooldown = 20 * 25;
         String detail = "exterior door is open at x=" + route.doorPos().getX();
         memory.addClue("DOOR_JAMMED_OPEN", "door", detail, bot.getServerWorld().getTime(), 0.72f);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        bot.getUuidAsString(),
-                        name,
-                        "curious",
-                        "DOOR_JAMMED_OPEN",
-                        "door",
-                        "Why is the exterior door open?",
-                        0.72f));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                this, "curious", "DOOR_JAMMED_OPEN", "door",
+                "Why is the exterior door open?", null, 22.0f, false);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal(
                     "[clue] " + name + ": Why is the exterior door open? (" + route.doorPos().toShortString() + ")");
@@ -1330,16 +1308,8 @@ public class BotController {
         String[] phrases = {"Excuse me!", "Oh, go ahead.", "Tight hallway!", "After you."};
         String phrase = phrases[random.nextInt(phrases.length)];
         memory.addClue("HALLWAY_EXCUSE", name, phrase, bot.getServerWorld().getTime(), 0.4f);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        bot.getUuidAsString(),
-                        name,
-                        "casual",
-                        "HALLWAY_EXCUSE",
-                        name,
-                        phrase,
-                        0.4f));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                this, "casual", "HALLWAY_EXCUSE", name, phrase, null, 12.0f, false);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal("[talk] " + name + ": " + phrase);
             for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {

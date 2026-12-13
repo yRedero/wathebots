@@ -105,10 +105,128 @@ public final class SpeechPayloads {
         }
     }
 
+    /** S2C: compact LLM generation job dispatched round-robin to ONE opted-in LLM client. */
+    public record LlmJobPayload(
+            String requestId,
+            String speakerUuid,
+            String speakerName,
+            String personaTag,
+            String tone,
+            String clueType,
+            String subject,
+            String detail,
+            String recentClues,
+            String heardPrompt,
+            String language
+    ) implements CustomPayload {
+        public static final Id<LlmJobPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "llm_job"));
+
+        public static final PacketCodec<RegistryByteBuf, LlmJobPayload> CODEC =
+                PacketCodec.of(
+                        (v, buf) -> {
+                            buf.writeString(v.requestId, 64);
+                            buf.writeString(v.speakerUuid, 40);
+                            buf.writeString(v.speakerName, 32);
+                            buf.writeString(v.personaTag, 96);
+                            buf.writeString(v.tone, 24);
+                            buf.writeString(v.clueType, 32);
+                            buf.writeString(v.subject, 64);
+                            buf.writeString(v.detail, 128);
+                            buf.writeString(v.recentClues, 256);
+                            buf.writeString(v.heardPrompt, 256);
+                            buf.writeString(v.language, 16);
+                        },
+                        buf -> new LlmJobPayload(
+                                buf.readString(64),
+                                buf.readString(40),
+                                buf.readString(32),
+                                buf.readString(96),
+                                buf.readString(24),
+                                buf.readString(32),
+                                buf.readString(64),
+                                buf.readString(128),
+                                buf.readString(256),
+                                buf.readString(256),
+                                buf.readString(16)
+                        ));
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
+    /** S2C: finalized bot utterance broadcast to nearby clients for local 3D TTS playback. */
+    public record BotUtterancePayload(
+            String speakerUuid,
+            String speakerName,
+            int voiceSeed,
+            String tone,
+            String text,
+            double x,
+            double y,
+            double z,
+            float maxRange
+    ) implements CustomPayload {
+        public static final Id<BotUtterancePayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "bot_utterance"));
+
+        public static final PacketCodec<RegistryByteBuf, BotUtterancePayload> CODEC =
+                PacketCodec.of(
+                        (v, buf) -> {
+                            buf.writeString(v.speakerUuid, 40);
+                            buf.writeString(v.speakerName, 32);
+                            buf.writeInt(v.voiceSeed);
+                            buf.writeString(v.tone, 24);
+                            buf.writeString(v.text, 200);
+                            buf.writeDouble(v.x);
+                            buf.writeDouble(v.y);
+                            buf.writeDouble(v.z);
+                            buf.writeFloat(v.maxRange);
+                        },
+                        buf -> new BotUtterancePayload(
+                                buf.readString(40),
+                                buf.readString(32),
+                                buf.readInt(),
+                                buf.readString(24),
+                                buf.readString(200),
+                                buf.readDouble(),
+                                buf.readDouble(),
+                                buf.readDouble(),
+                                buf.readFloat()
+                        ));
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
+    /** C2S: local STT transcript sent from a player's client to nearby bots. */
+    public record PlayerSpeechPayload(String transcript, boolean isWhisper) implements CustomPayload {
+        public static final Id<PlayerSpeechPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "player_speech"));
+
+        public static final PacketCodec<RegistryByteBuf, PlayerSpeechPayload> CODEC =
+                PacketCodec.tuple(
+                        PacketCodecs.STRING, PlayerSpeechPayload::transcript,
+                        PacketCodecs.BOOL, PlayerSpeechPayload::isWhisper,
+                        PlayerSpeechPayload::new);
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
     public static void init() {
         PayloadTypeRegistry.playS2C().register(SpeechIntentPayload.ID, SpeechIntentPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechResultPayload.ID, SpeechResultPayload.CODEC);
+        PayloadTypeRegistry.playC2S().register(PlayerSpeechPayload.ID, PlayerSpeechPayload.CODEC);
 
         ServerPlayNetworking.registerGlobalReceiver(SpeechCapabilityPayload.ID, (payload, ctx) -> {
             UUID id = ctx.player().getUuid();
@@ -120,9 +238,37 @@ public final class SpeechPayloads {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(SpeechResultPayload.ID, (payload, ctx) -> {
-            LOGGER.debug("[wathebots] speech result {} from {}: {}",
-                    payload.requestId(), ctx.player().getName().getString(), payload.text());
+            redero.wathebots.speech.SpeechCoordinator.onLlmResult(ctx.server(), ctx.player(), payload);
         });
+
+        ServerPlayNetworking.registerGlobalReceiver(PlayerSpeechPayload.ID, (payload, ctx) -> {
+            redero.wathebots.speech.SpeechNlu.onPlayerSpeech(ctx.player(), payload.transcript(), payload.isWhisper());
+        });
+    }
+
+    public static java.util.List<UUID> llmClients() {
+        return java.util.List.copyOf(LLM_CLIENTS);
+    }
+
+    public static boolean sendLlmJob(ServerPlayerEntity target, LlmJobPayload payload) {
+        if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, LlmJobPayload.ID)) {
+            return false;
+        }
+        ServerPlayNetworking.send(target, payload);
+        return true;
+    }
+
+    public static void broadcastUtterance(MinecraftServer server, BotUtterancePayload payload, double rangeSq) {
+        if (server == null) return;
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            if (p.networkHandler == null || !ServerPlayNetworking.canSend(p, BotUtterancePayload.ID)) continue;
+            double dx = p.getX() - payload.x();
+            double dy = p.getY() - payload.y();
+            double dz = p.getZ() - payload.z();
+            if (dx * dx + dy * dy + dz * dz <= rangeSq) {
+                ServerPlayNetworking.send(p, payload);
+            }
+        }
     }
 
     public static void clearPlayer(UUID playerId) {

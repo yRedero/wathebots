@@ -42,16 +42,8 @@ public final class BotReportBus {
         lastReportTick.put(victim.bot.getUuid(), now);
 
         victim.memory.addClue("SCREAM", attackerName, screamText, now, 0.90f);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        victim.bot.getUuidAsString(),
-                        victim.name,
-                        "scream",
-                        "SCREAM",
-                        attackerName,
-                        screamText,
-                        0.90f));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                victim, "scream", "SCREAM", attackerName, screamText, null, 36.0f, true);
         BotRegistry.broadcastNoise(victim.bot.getServerWorld(), victim.bot.getPos(), 34.0,
                 victim.bot.getUuid(), "scream", 1.0f);
         if (BotConfig.get().debugClues) {
@@ -74,16 +66,9 @@ public final class BotReportBus {
                 ? "I found an old skeleton near x=" + (int) pos.x + "..."
                 : "There's a dead body near x=" + (int) pos.x + "!";
         finder.memory.addClue("BODY_FOUND", skeleton ? "skeleton" : "body", msg, now, skeleton ? 0.55f : 0.90f);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        finder.bot.getUuidAsString(),
-                        finder.name,
-                        skeleton ? "curious" : "alert",
-                        "BODY_FOUND",
-                        skeleton ? "skeleton" : "body",
-                        msg,
-                        skeleton ? 0.55f : 0.90f));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                finder, skeleton ? "curious" : "alert", "BODY_FOUND",
+                skeleton ? "skeleton" : "body", msg, null, 28.0f, !skeleton);
         if (!skeleton) {
             BotRegistry.broadcastNoise(finder.bot.getServerWorld(), pos, 26.0,
                     finder.bot.getUuid(), "body_found", 0.85f);
@@ -141,16 +126,9 @@ public final class BotReportBus {
         // Always record as a structured Clue for future SpeechIntent/LLM/TTS
         String clueType = fabricated ? "FRAME" : "REPORT";
         reporter.memory.addClue(clueType, suspectName, chatMessage, now, baseConfidence);
-        redero.wathebots.net.SpeechPayloads.broadcastIntent(server,
-                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
-                        UUID.randomUUID().toString(),
-                        reporter.bot.getUuidAsString(),
-                        reporter.name,
-                        fabricated ? "gaslight" : "accusation",
-                        clueType,
-                        suspectName,
-                        chatMessage,
-                        baseConfidence));
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                reporter, fabricated ? "gaslight" : "accusation", clueType,
+                suspectName, chatMessage, null, 28.0f, true);
 
         if (BotConfig.get().debugClues) {
             Text dbg = Text.literal("[clue] " + reporter.name + " -> " + suspectName
