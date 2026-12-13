@@ -135,12 +135,16 @@ public final class TrainNavGrid {
             if (sampledCols[colIdx]) continue;
             int x = minX + colIdx / sz;
             int z = minZ + colIdx % sz;
-            if (!world.isChunkLoaded(new BlockPos(x, minY, z))) continue; // retry on a later pass
+            if (!world.isChunkLoaded(new BlockPos(x, minY, z))) continue; // picked up on a later pass
             sampledCols[colIdx] = true;
             sampledCount++;
             sampleColumn(world, x, z);
-            if (!isComplete() && System.nanoTime() - t0 > budgetNanos) return false;
+            if (!isComplete() && System.nanoTime() - t0 > budgetNanos) {
+                cursor = 0; // rewind: columns skipped for unloaded chunks must be retried
+                return false;
+            }
         }
+        cursor = 0; // full sweep done (or nothing left to sample) — rescan for late-loading chunks
         buildNanos += System.nanoTime() - t0;
         return isComplete();
     }
