@@ -115,8 +115,10 @@ public final class NavTargets {
 
     /**
      * Find an unoccupied {@link MountableBlock} (couch, bar stool, chair) near the bot.
+     *
+     * @param exclude seat to ignore (the one the bot just left — re-sit loop guard), may be {@code null}
      */
-    public static Optional<BlockPos> findNearbySeat(ServerWorld world, ServerPlayerEntity bot, int radius, Random random) {
+    public static Optional<BlockPos> findNearbySeat(ServerWorld world, ServerPlayerEntity bot, int radius, Random random, BlockPos exclude) {
         BlockPos origin = bot.getBlockPos();
         BlockPos best = null;
         int seen = 0;
@@ -125,6 +127,7 @@ public final class NavTargets {
                 for (int dy = -1; dy <= 1; dy++) {
                     BlockPos pos = origin.add(dx, dy, dz);
                     if (!world.isChunkLoaded(pos)) continue;
+                    if (exclude != null && pos.equals(exclude)) continue;
                     BlockState state = world.getBlockState(pos);
                     if (!(state.getBlock() instanceof MountableBlock)) continue;
                     if (!world.getBlockState(pos.up()).getCollisionShape(world, pos.up()).isEmpty()) continue;

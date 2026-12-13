@@ -61,6 +61,13 @@ public class BotController {
     private int goalTimerTicks;
     private int nextIdleLookTick;
 
+    // Seat re-sit guard: after leaving a seat (timer expiry OR forced dismount,
+    // e.g. a killer breaking off a stalk) the bot remembers it and ignores both
+    // that seat and new SIT_LOUNGE goals for a short cooldown while it walks away.
+    private boolean seated;
+    private BlockPos lastSeatPos;
+    private int seatCooldownTicks;
+
     public BotController(EntityPlayerMPFake bot) {
         this.bot = bot;
         this.name = bot.getName().getString();
@@ -84,6 +91,8 @@ public class BotController {
         this.role = game.getRole(bot);
         this.phase = BotPhase.IN_GAME;
         this.memory.reset();
+        if (bot.hasVehicle()) bot.stopRiding();
+        this.seated = false;
         this.steering.stop();
         // stagger first move so all bots don't bolt on the exact same tick
         this.pauseTicks = 20 + random.nextInt(60);
@@ -133,6 +142,9 @@ public class BotController {
         this.activityGoal = ActivityGoal.VISIT_CAR;
         this.targetSeat = null;
         this.goalTimerTicks = 0;
+        this.seated = false;
+        this.lastSeatPos = null;
+        this.seatCooldownTicks = 0;
         if (bot.hasVehicle()) bot.stopRiding();
         this.nextLobbyLookTick = age + 40 + random.nextInt(80);
     }
@@ -140,6 +152,7 @@ public class BotController {
     /** per-server-tick dispatch (called by BotRegistry) */
     public void tick() {
         age++;
+        if (seatCooldownTicks > 0) seatCooldownTicks--;
         if (!bot.isAlive() || bot.isSpectator()) {
             if (steering.hasTarget()) steering.stop();
             return;
@@ -226,19 +239,29 @@ public class BotController {
 
         switch (activityGoal) {
             case SIT_LOUNGE -> {
-                if (bot.hasVehicle()) {
+                if (seated) {
+                    if (!bot.hasVehicle()) {
+                        // Forced dismount mid-sit (e.g. we started stalking/fleeing):
+                        // remember the seat and do something else for a while first.
+                        seated = false;
+                        rememberSeatCooldown();
+                        pickNextActivityGoal();
+                        return;
+                    }
                     // Sitting comfortably — look around gently until timer expires
                     goalTimerTicks--;
                     tickAmbientLook();
                     if (goalTimerTicks <= 0) {
                         bot.stopRiding();
-                        targetSeat = null;
+                        seated = false;
+                        rememberSeatCooldown();
                         pickNextActivityGoal();
                     }
                     return;
                 }
                 if (targetSeat == null) {
-                    Optional<BlockPos> seat = NavTargets.findNearbySeat(bot.getServerWorld(), bot, 7, random);
+                    BlockPos exclude = seatCooldownTicks > 0 ? lastSeatPos : null;
+                    Optional<BlockPos> seat = NavTargets.findNearbySeat(bot.getServerWorld(), bot, 7, random, exclude);
                     if (seat.isPresent()) {
                         targetSeat = seat.get();
                         steering.setTarget(targetSeat.toCenterPos(), false);
@@ -250,6 +273,7 @@ public class BotController {
                 if (bot.squaredDistanceTo(targetSeat.toCenterPos()) <= 2.2 * 2.2) {
                     steering.stop();
                     if (NavTargets.sitOn(bot, targetSeat)) {
+                        seated = true;
                         goalTimerTicks = 160 + random.nextInt(220); // sit 8–19s
                     } else {
                         targetSeat = null;
@@ -263,6 +287,7 @@ public class BotController {
                         targetSeat = null;
                         pickNextActivityGoal();
                     } else {
+                        seated = true;
                         goalTimerTicks = 160 + random.nextInt(220);
                     }
                 }
@@ -297,7 +322,7 @@ public class BotController {
     private void pickNextActivityGoal() {
         targetSeat = null;
         float roll = random.nextFloat();
-        if (roll < 0.32f) {
+        if (roll < 0.32f && seatCooldownTicks <= 0) {
             activityGoal = ActivityGoal.SIT_LOUNGE;
             pauseTicks = 10 + random.nextInt(20);
         } else if (roll < 0.52f) {
@@ -308,6 +333,13 @@ public class BotController {
             activityGoal = ActivityGoal.VISIT_CAR;
             pauseTicks = 15 + random.nextInt(35);
         }
+    }
+
+    /** Remember the seat we just left and block re-sitting (same seat AND new sit goals) briefly. */
+    private void rememberSeatCooldown() {
+        if (targetSeat != null) lastSeatPos = targetSeat;
+        targetSeat = null;
+        seatCooldownTicks = 120 + random.nextInt(121); // 6–12 s
     }
 
     private void tickAmbientLook() {
