@@ -2,11 +2,13 @@ package redero.wathebots.role;
 
 import dev.doctor4t.wathe.api.WatheGameModes;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
+import dev.doctor4t.wathe.cca.PlayerShopComponent;
 import dev.doctor4t.wathe.index.WatheItems;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import redero.wathebots.bot.BotController;
 import redero.wathebots.bot.BotReportBus;
+import redero.wathebots.config.BotConfig;
 import redero.wathebots.game.WatheActions;
 
 import java.util.ArrayList;
@@ -61,12 +63,10 @@ public class KillerBehavior implements RoleBehavior {
     public void tick(BotController ctx) {
         ServerPlayerEntity bot = ctx.bot;
 
-        // Ensure we have a knife (buy via PlayerShopComponent if needed)
+        // Periodic killer economy & item decision making
         if (--rebuyCheckTicks <= 0) {
-            rebuyCheckTicks = 40;
-            if (!WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
-                WatheActions.tryBuy(bot, WatheItems.KNIFE);
-            }
+            rebuyCheckTicks = 60;
+            considerShopPurchases(ctx);
         }
 
         // Always keep knife holstered while blending in
@@ -85,7 +85,9 @@ public class KillerBehavior implements RoleBehavior {
         if (cooldownWalkAwayTicks > 0 || !knifeReady) {
             if (cooldownWalkAwayTicks > 0) cooldownWalkAwayTicks--;
             holsterKnife(bot);
-            ctx.tickWander(false);
+            // Panic-sprint away right after a risky kill; walk calmly once composed
+            boolean panicSprint = cooldownWalkAwayTicks > 140 && ctx.personality.steadiness < 0.55f;
+            ctx.tickWander(panicSprint);
             return;
         }
 
@@ -158,6 +160,51 @@ public class KillerBehavior implements RoleBehavior {
             ctx.moveTo(target.getPos(), dist > 10.0 && ctx.personality.aggression > 0.5f);
         }
         ctx.steering.tick();
+    }
+
+    /**
+     * Spend killer balance purposefully based on role needs and personality:
+     * 1) Knife first, 2) Lockpick in keys doorMode, 3) Crowbar for exterior/roof access,
+     * 4) Blackout (200) before hunting when bold, 5) Psycho Mode (300) for high-crazy killers.
+     */
+    private void considerShopPurchases(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        int balance = PlayerShopComponent.KEY.get(bot).balance;
+        if (balance < 25) return;
+
+        // 1. Always secure a knife first (100)
+        if (!WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
+            WatheActions.tryBuy(bot, WatheItems.KNIFE);
+            return;
+        }
+
+        // 2. In keys mode, buy a lockpick (50) so locked cabin doors don't block hunts
+        if ("keys".equalsIgnoreCase(BotConfig.get().doorMode)
+                && balance >= 50
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.LOCKPICK))) {
+            WatheActions.tryBuy(bot, WatheItems.LOCKPICK);
+            return;
+        }
+
+        // 3. Aggressive or crazy killers buy a crowbar (25) to open exterior/roof routes
+        if (balance >= 75
+                && (ctx.personality.aggression > 0.45f || ctx.personality.crazy > 0.35f)
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))) {
+            WatheActions.tryBuy(bot, WatheItems.CROWBAR);
+            return;
+        }
+
+        // 4. High-crazy killers with 300+ may trigger Psycho Mode
+        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.35f) {
+            WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE);
+            return;
+        }
+
+        // 5. Bold killers with 200+ trigger a Blackout right before hunting
+        if (balance >= 200 && cooldownWalkAwayTicks <= 40
+                && ctx.personality.aggression > 0.4f && ctx.random.nextFloat() < 0.4f) {
+            WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
+        }
     }
 
     private void holsterKnife(ServerPlayerEntity bot) {

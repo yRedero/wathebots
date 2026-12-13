@@ -463,7 +463,7 @@ public class Steering {
         return new Vec3d(sx, 0.0, sz);
     }
 
-    /** Check whether walking {@code dist} blocks along {@code angleRad} hits a solid block or chair. */
+    /** Check whether walking {@code dist} blocks along {@code angleRad} hits a solid block or chair (respects thin side panels). */
     private boolean isBlockedAhead(double angleRad, double dist) {
         ServerWorld world = bot.getServerWorld();
         double px = bot.getX() + Math.cos(angleRad) * dist;
@@ -477,8 +477,9 @@ public class Steering {
                 || feetState.getBlock() instanceof net.minecraft.block.DoorBlock) {
             return false;
         }
-        return !feetState.getCollisionShape(world, feet).isEmpty()
-                || !world.getBlockState(head).getCollisionShape(world, head).isEmpty();
+        return !redero.wathebots.nav.TrainNavGrid.fitsPlayerInCell(
+                feetState.getCollisionShape(world, feet),
+                world.getBlockState(head).getCollisionShape(world, head));
     }
 
     /**

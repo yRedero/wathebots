@@ -330,8 +330,12 @@ public final class TrainNavGrid {
 
     /**
      * Check whether a vanilla player hitbox (0.6×1.8) fits anywhere horizontally inside
-     * the cell without intersecting thin side panels or ledges (offsets tested: center + ±0.2).
+     * the cell without intersecting thin side panels or ledges (offsets tested: center + ±0.18).
      */
+    public static boolean fitsPlayerInCell(VoxelShape feetShape, VoxelShape headShape) {
+        return fitsPlayerBox(feetShape, headShape);
+    }
+
     private static boolean fitsPlayerBox(VoxelShape feetShape, VoxelShape headShape) {
         double half = 0.29;
         double[] offsets = {0.0, -0.18, 0.18};

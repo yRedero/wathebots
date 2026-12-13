@@ -364,11 +364,18 @@ public class BotController {
         targetSeat = null;
         navGoal = null; // drop any pending path for the previous goal
         AsyncPathfinder.cancel(bot.getUuid());
+        boolean inCorridor = false;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid != null) {
+            byte f = grid.flagsAt(bot.getBlockX(), bot.getBlockY(), bot.getBlockZ());
+            inCorridor = (f & (TrainNavGrid.F_CORRIDOR | TrainNavGrid.F_DOOR)) != 0;
+        }
         float roll = random.nextFloat();
-        if (roll < 0.32f && seatCooldownTicks <= 0) {
+        if (roll < 0.34f && seatCooldownTicks <= 0) {
             activityGoal = ActivityGoal.SIT_LOUNGE;
             pauseTicks = 10 + random.nextInt(20);
-        } else if (roll < 0.52f) {
+        } else if (!inCorridor && roll < 0.54f) {
+            // Only linger in open social/cabin spaces, never stop in narrow hallways or doorways
             activityGoal = ActivityGoal.LINGER;
             goalTimerTicks = 80 + random.nextInt(120); // 4–10s calm pause
             steering.stop();
@@ -486,10 +493,15 @@ public class BotController {
         if (world.isChunkLoaded(eyePos)) {
             VoxelShape shape = world.getBlockState(eyePos).getCollisionShape(world, eyePos);
             if (!shape.isEmpty()) {
-                Box b = shape.getBoundingBox(); // block-local bounds
-                buried = eye.x >= eyePos.getX() + b.minX && eye.x < eyePos.getX() + b.maxX
-                        && eye.y >= eyePos.getY() + b.minY && eye.y < eyePos.getY() + b.maxY
-                        && eye.z >= eyePos.getZ() + b.minZ && eye.z < eyePos.getZ() + b.maxZ;
+                // Check individual collision boxes (not the outer union box, which false-triggers on dual side panels!)
+                for (Box b : shape.getBoundingBoxes()) {
+                    if (eye.x >= eyePos.getX() + b.minX && eye.x < eyePos.getX() + b.maxX
+                            && eye.y >= eyePos.getY() + b.minY && eye.y < eyePos.getY() + b.maxY
+                            && eye.z >= eyePos.getZ() + b.minZ && eye.z < eyePos.getZ() + b.maxZ) {
+                        buried = true;
+                        break;
+                    }
+                }
             }
         }
         if (buried) {

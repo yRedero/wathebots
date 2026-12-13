@@ -77,7 +77,11 @@ public final class WatheActions {
         new KnifeStabPayload.Receiver().receive(
                 new KnifeStabPayload(target.getId()),
                 new BotContext(killer));
-        LOGGER.info("[wathebots] {} stabbed {}", killer.getName().getString(), target.getName().getString());
+        var killerRole = GameWorldComponent.KEY.get(killer.getWorld()).getRole(killer);
+        var victimRole = GameWorldComponent.KEY.get(target.getWorld()).getRole(target);
+        LOGGER.info("[wathebots] {} ({}) stabbed {} ({})",
+                killer.getName().getString(), killerRole == null ? "?" : killerRole.identifier().getPath(),
+                target.getName().getString(), victimRole == null ? "?" : victimRole.identifier().getPath());
         return true;
     }
 
@@ -98,7 +102,11 @@ public final class WatheActions {
                 new BotContext(shooter));
         BotRegistry.broadcastNoise(shooter.getServerWorld(), shooter.getPos(), 32.0,
                 shooter.getUuid(), "gunshot", 1.0f);
-        LOGGER.info("[wathebots] {} shot at {}", shooter.getName().getString(), target.getName().getString());
+        var shooterRole = GameWorldComponent.KEY.get(shooter.getWorld()).getRole(shooter);
+        var victimRole = GameWorldComponent.KEY.get(target.getWorld()).getRole(target);
+        LOGGER.info("[wathebots] {} ({}) shot at {} ({})",
+                shooter.getName().getString(), shooterRole == null ? "?" : shooterRole.identifier().getPath(),
+                target.getName().getString(), victimRole == null ? "?" : victimRole.identifier().getPath());
         return true;
     }
 
