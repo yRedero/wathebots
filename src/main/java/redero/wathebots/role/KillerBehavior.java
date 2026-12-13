@@ -120,6 +120,28 @@ public class KillerBehavior implements RoleBehavior {
             }
         }
 
+        // Active poison vial use: when alone near an unpoisoned food/drink tray, poison it!
+        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL)) && ctx.canUseRoof()) {
+            var tray = redero.wathebots.bot.movement.NavTargets.findNearbyFoodOrDrinkTray(
+                    bot.getServerWorld(), bot.getBlockPos(), ctx.random.nextBoolean(), 10);
+            if (tray.isPresent()) {
+                var pos = tray.get();
+                if (bot.getServerWorld().getBlockEntity(pos) instanceof dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity plate
+                        && plate.getPoisoner() == null) {
+                    if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
+                        if (WatheActions.tryPoisonTray(bot, pos)) {
+                            holsterDelayTicks = 6;
+                            return;
+                        }
+                    } else {
+                        ctx.moveTo(pos.toCenterPos(), false);
+                        ctx.steering.tick();
+                        return;
+                    }
+                }
+            }
+        }
+
         // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door,
         // jam it open and occasionally wait on the outside bar to ambush investigators!
         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
@@ -295,6 +317,15 @@ public class KillerBehavior implements RoleBehavior {
                 && ctx.personality.aggression > 0.35f
                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
             WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
+            return;
+        }
+
+        // 3c. Patient/cautious killers buy a Poison Vial (100) to spike food platters or drink trays
+        if (balance >= 100
+                && ctx.personality.caution > 0.45f
+                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))
+                && ctx.random.nextFloat() < 0.45f) {
+            WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
             return;
         }
 

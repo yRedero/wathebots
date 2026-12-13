@@ -188,8 +188,17 @@ public final class BotsCommand {
             return 0;
         }
         long now = controller.bot.getServerWorld().getTime();
-        context.getSource().sendFeedback(() -> Text.literal(
-                controller.name + " memory: " + controller.memory.summary(now)), false);
+        StringBuilder sb = new StringBuilder(controller.name).append(" memory: ").append(controller.memory.summary(now));
+        var clues = controller.memory.recentClues();
+        int start = Math.max(0, clues.size() - 6);
+        for (int i = start; i < clues.size(); i++) {
+            var c = clues.get(i);
+            sb.append("\n  [").append(c.type()).append("] ").append(c.subject())
+                    .append(" — ").append(c.detail())
+                    .append(String.format(Locale.ROOT, " (%.2f)", c.confidence()));
+        }
+        String out = sb.toString();
+        context.getSource().sendFeedback(() -> Text.literal(out), false);
         return 1;
     }
 

@@ -230,6 +230,29 @@ public final class WatheActions {
         return true;
     }
 
+    /**
+     * Poison a {@link dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity} food platter
+     * or drink tray with a {@link WatheItems#POISON_VIAL}.
+     */
+    public static boolean tryPoisonTray(ServerPlayerEntity killer, BlockPos trayPos) {
+        if (!killer.isAlive() || killer.isSpectator()) return false;
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        if (killer.squaredDistanceTo(trayPos.toCenterPos()) > 3.2 * 3.2) return false;
+        var world = killer.getServerWorld();
+        if (!(world.getBlockEntity(trayPos) instanceof dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity plate)) {
+            return false;
+        }
+        if (plate.getPoisoner() != null || plate.getStoredItems().isEmpty()) return false;
+        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.POISON_VIAL)) < 0) return false;
+
+        plate.setPoisoner(killer.getUuidAsString());
+        if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
+        killer.playSoundToPlayer(SoundEvents.BLOCK_BREWING_STAND_BREW, SoundCategory.BLOCKS, 0.5f, 1.0f);
+        killer.swingHand(Hand.MAIN_HAND);
+        LOGGER.info("[wathebots] {} poisoned tray at {}", killer.getName().getString(), trayPos);
+        return true;
+    }
+
     public static int shopIndexOf(Item item) {
         for (int i = 0; i < GameConstants.SHOP_ENTRIES.size(); i++) {
             ShopEntry entry = GameConstants.SHOP_ENTRIES.get(i);

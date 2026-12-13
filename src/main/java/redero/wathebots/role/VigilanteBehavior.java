@@ -96,6 +96,8 @@ public class VigilanteBehavior implements RoleBehavior {
                 best = other;
             }
         }
-        return best;
+        if (best != null) return best;
+        // Also draw/target anyone openly holding a killer-only contraband item in FOV
+        return ctx.memory.nearestVisibleKillerItemHolder(bot).orElse(null);
     }
 }

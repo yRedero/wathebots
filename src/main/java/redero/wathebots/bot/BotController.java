@@ -310,6 +310,7 @@ public class BotController {
         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
             memory.scan(bot, bot.getServerWorld().getTime());
             updateIsolationAlert();
+            checkOpenExteriorDoorCuriosity();
         }
         // Instant crouch-spam greeting mirroring (every 4 ticks)
         if ((age + scanOffset) % 4 == 0) {
@@ -981,8 +982,11 @@ public class BotController {
             }
         }
         // Curious/alert bots (not killers sneaking around) may walk over to inspect loud sounds
-        if (!canUseRoof() && !seated && random.nextFloat() < (0.25f + personality.curiosity * 0.45f)) {
-            moveTo(pos, false);
+        // Vigilantes sprint straight toward screams!
+        boolean isScream = "scream".equals(reason);
+        if (!canUseRoof() && !seated && (isScream && behavior instanceof VigilanteBehavior
+                || random.nextFloat() < (0.25f + personality.curiosity * 0.45f))) {
+            moveTo(pos, isScream);
         }
     }
 
@@ -1198,6 +1202,53 @@ public class BotController {
             nextIdleLookTick = age + 55 + random.nextInt(95);
         } else {
             steering.tickIdleLook();
+        }
+    }
+
+    private int doorCuriosityCooldown;
+
+    /** Non-killers notice an open/jammed exterior door, comment on it, and may peek over (feeding ledge ambushes!). */
+    private void checkOpenExteriorDoorCuriosity() {
+        if (doorCuriosityCooldown > 0) {
+            doorCuriosityCooldown -= SIGHT_SCAN_INTERVAL;
+            return;
+        }
+        if (role != null && role.canUseKiller()) return;
+        if (seated || roofPhase != RoofPhase.NONE) return;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return;
+        TrainNavGrid.RoofRoute route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
+        if (route == null) return;
+        if (bot.squaredDistanceTo(route.doorPos().toCenterPos()) > 9.0 * 9.0) return;
+        var st = bot.getServerWorld().getBlockState(route.doorPos());
+        if (!(st.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock)
+                || !st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+            return;
+        }
+        if (!BotMemory.isInFieldOfView(bot, route.doorPos().toCenterPos())) return;
+        doorCuriosityCooldown = 20 * 25;
+        String detail = "exterior door is open at x=" + route.doorPos().getX();
+        memory.addClue("DOOR_JAMMED_OPEN", "door", detail, bot.getServerWorld().getTime(), 0.72f);
+        redero.wathebots.net.SpeechPayloads.broadcastIntent(bot.getServer(),
+                new redero.wathebots.net.SpeechPayloads.SpeechIntentPayload(
+                        UUID.randomUUID().toString(),
+                        bot.getUuidAsString(),
+                        name,
+                        "curious",
+                        "DOOR_JAMMED_OPEN",
+                        "door",
+                        "Why is the exterior door open?",
+                        0.72f));
+        if (BotConfig.get().debugClues) {
+            net.minecraft.text.Text line = net.minecraft.text.Text.literal(
+                    "[clue] " + name + ": Why is the exterior door open? (" + route.doorPos().toShortString() + ")");
+            for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
+                if (p.hasPermissionLevel(2)) p.sendMessage(line, false);
+            }
+        }
+        if (personality.curiosity > 0.45f || personality.quirk == BotPersonality.Quirk.NOSY) {
+            steering.face(route.doorPos().toCenterPos());
+            moveTo(route.insideStand().toCenterPos(), false);
         }
     }
 
