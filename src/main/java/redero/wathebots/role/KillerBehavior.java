@@ -189,6 +189,13 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
+        // When patrolling the train roof, stay on the roof centerline instead of stalling toward targets inside!
+        if (bot.getY() >= 125.5 && !ctx.isClimbingRoof()) {
+            holsterKnife(bot);
+            ctx.tickWander(false);
+            return;
+        }
+
         ServerPlayerEntity target = resolveTarget(bot);
         if (target == null) {
             holsterKnife(bot);

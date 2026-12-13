@@ -105,6 +105,11 @@ public final class WatheActions {
         new KnifeStabPayload.Receiver().receive(
                 new KnifeStabPayload(target.getId()),
                 new BotContext(killer));
+        // Broadcast stab sound world-wide so nearby players/witnesses reliably hear it
+        killer.getServerWorld().playSound(null, target.getX(), target.getY(), target.getZ(),
+                dev.doctor4t.wathe.index.WatheSounds.ITEM_KNIFE_STAB, SoundCategory.PLAYERS, 1.0f, 1.0f);
+        BotRegistry.broadcastNoise(killer.getServerWorld(), target.getPos(), 12.0,
+                killer.getUuid(), "knife", 0.65f);
         var killerRole = GameWorldComponent.KEY.get(killer.getWorld()).getRole(killer);
         var victimRole = GameWorldComponent.KEY.get(target.getWorld()).getRole(target);
         LOGGER.info("[wathebots] {} ({}) stabbed {} ({})",

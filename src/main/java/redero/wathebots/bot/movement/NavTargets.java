@@ -268,6 +268,8 @@ public final class NavTargets {
                     BlockState state = world.getBlockState(pos);
                     if (!(state.getBlock() instanceof TrimmedBedBlock)) continue;
                     if (state.get(TrimmedBedBlock.OCCUPIED)) continue;
+                    // Always return the HEAD block so bots sleep with their head in the pillow (not feet)
+                    if (state.get(TrimmedBedBlock.PART) != net.minecraft.block.enums.BedPart.HEAD) continue;
                     double dSq = pos.getSquaredDistance(origin);
                     if (dSq < bestDistSq) {
                         bestDistSq = dSq;

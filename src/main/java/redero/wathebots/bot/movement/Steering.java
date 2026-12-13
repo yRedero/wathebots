@@ -455,8 +455,19 @@ public class Steering {
             return false;
         }
 
+        // Smooth doorway centering: if our feet are inside/adjacent to an open door block,
+        // nudge perpendicular axis toward the door center so we don't snag on the doorframe
+        Vec3d doorGoal = goal;
+        BlockPos curPos = bot.getBlockPos();
+        if (bot.getServerWorld().getBlockState(curPos).getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock) {
+            doorGoal = new Vec3d(curPos.getX() + 0.5, goal.y, curPos.getZ() + 0.5);
+            if (Math.hypot(doorGoal.x - bot.getX(), doorGoal.z - bot.getZ()) < 0.35) {
+                doorGoal = goal;
+            }
+        }
+
         // Compute desired direction vector + local separation from nearby players
-        Vec3d moveDir = new Vec3d(dx, 0.0, dz).normalize();
+        Vec3d moveDir = new Vec3d(doorGoal.x - bot.getX(), 0.0, doorGoal.z - bot.getZ()).normalize();
         Vec3d sep = computeSeparation();
         if (sep.lengthSquared() > 0.001) {
             moveDir = moveDir.add(sep.multiply(0.95)).normalize();
@@ -580,7 +591,12 @@ public class Steering {
                 actionPack.setSprinting(false);
                 actionPack.setForward(0.0f);
                 actionPack.setStrafing(yieldStrafe);
-                if (onHallwayYield != null && hallwayPhraseCooldown == 0) {
+                // Only say hallway-passing phrases when actually standing in a corridor cell (not inside a cabin!)
+                var grid = redero.wathebots.nav.NavGridManager.get();
+                boolean inRealHallway = grid != null
+                        && (grid.flagsAt(bot.getBlockX(), bot.getBlockY(), bot.getBlockZ())
+                                & redero.wathebots.nav.TrainNavGrid.F_CORRIDOR) != 0;
+                if (inRealHallway && onHallwayYield != null && hallwayPhraseCooldown == 0) {
                     hallwayPhraseCooldown = 140;
                     onHallwayYield.run();
                 }

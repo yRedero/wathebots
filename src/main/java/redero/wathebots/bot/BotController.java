@@ -407,6 +407,23 @@ public class BotController {
             return;
         }
 
+        // Social seating urge: if wandering/lingering with nothing urgent and we see someone sitting nearby, go join them!
+        if (!seated && seatCooldownTicks <= 0
+                && (activityGoal == ActivityGoal.VISIT_CAR || activityGoal == ActivityGoal.LINGER)
+                && bot.getY() < 125.0) {
+            for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+                if (other == bot || !other.isAlive() || other.isSpectator() || !other.hasVehicle()) continue;
+                if (!(other.getVehicle() instanceof dev.doctor4t.wathe.block.entity.SeatEntity)) continue;
+                if (other.squaredDistanceTo(bot) > 8.5 * 8.5) continue;
+                if (!BotMemory.isInFieldOfView(bot, other.getEyePos())) continue;
+                if (!bot.canSee(other)) continue;
+                if (random.nextFloat() < 0.04f + personality.socialness * 0.05f) {
+                    requestSitGoal();
+                    break;
+                }
+            }
+        }
+
         switch (activityGoal) {
             case SIT_LOUNGE -> {
                 if (seated) {
@@ -592,6 +609,19 @@ public class BotController {
             }
             case VISIT_CAR -> {
                 if (!steering.hasTarget()) {
+                    // When on the train roof, smoothly patrol the wide clear center strip (z=-536) instead of stalling toward c=7 inside!
+                    if (bot.getY() >= 125.5) {
+                        TrainNavGrid grid = NavGridManager.get();
+                        int dir = random.nextBoolean() ? 1 : -1;
+                        int tx = bot.getBlockX() + dir * (6 + random.nextInt(14));
+                        int tz = -536 + (random.nextInt(3) - 1); // z=-537..-535 wide clear center strip
+                        if (grid != null) {
+                            var s = grid.stats();
+                            tx = Math.max(s.minX() + 10, Math.min(s.minX() + s.sx() - 10, tx));
+                        }
+                        steering.setTarget(new Vec3d(tx + 0.5, bot.getY(), tz + 0.5), false);
+                        return;
+                    }
                     Optional<Vec3d> target = Optional.empty();
                     TrainNavGrid grid = NavGridManager.get();
                     if (grid != null && grid.isComplete()) {
@@ -1159,7 +1189,7 @@ public class BotController {
         // When idle/seated near another player, turn head toward them and occasionally make small talk!
         if (age >= nextSocialTalkTick) {
             for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
-                if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                if (other == bot || !other.isAlive() || other.isSpectator() || other.isSleeping()) continue;
                 if (other.squaredDistanceTo(bot) > 6.5 * 6.5) continue;
                 if (!BotMemory.isInFieldOfView(bot, other.getEyePos())) continue;
                 if (!bot.canSee(other)) continue;
