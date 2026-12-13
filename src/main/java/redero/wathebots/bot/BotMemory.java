@@ -29,6 +29,9 @@ public class BotMemory {
     public record Sighting(UUID playerId, String name, Vec3d pos, long tick,
                            boolean holdingKnife, boolean holdingGun) {}
 
+    /** Structured talking point / clue stored for later deduction or SpeechIntent serialization. */
+    public record Clue(String type, String subject, String detail, long tick, float confidence) {}
+
     private record Suspicion(float confidence, String reason, long untilTick) {}
 
     private final Map<UUID, Sighting> sightings = new HashMap<>();
@@ -39,6 +42,8 @@ public class BotMemory {
     private final Map<UUID, Integer> cleanSightings = new HashMap<>();
     /** Car X-segment (~24 blocks) -> last tick visited (for process-of-elimination sweeps). */
     private final Map<Integer, Long> visitedSegments = new HashMap<>();
+    /** Rolling buffer of structured clues (capped at 12) for future speech/deduction. */
+    private final Deque<Clue> clues = new ArrayDeque<>();
     private final Set<UUID> investigatedBodies = new HashSet<>();
     private PlayerBodyEntity nearestUnseenBody;
 
@@ -48,8 +53,18 @@ public class BotMemory {
         credibility.clear();
         cleanSightings.clear();
         visitedSegments.clear();
+        clues.clear();
         investigatedBodies.clear();
         nearestUnseenBody = null;
+    }
+
+    public void addClue(String type, String subject, String detail, long tick, float confidence) {
+        clues.addLast(new Clue(type, subject, detail, tick, confidence));
+        while (clues.size() > 12) clues.removeFirst();
+    }
+
+    public List<Clue> recentClues() {
+        return List.copyOf(clues);
     }
 
     /** True once a corpse has decomposed into a skeleton ("I'm late to this kill"). */
@@ -156,10 +171,11 @@ public class BotMemory {
     }
 
     public String summary(long now) {
-        return String.format(Locale.ROOT, "sightings=%d suspects=%d lowCred=%d",
+        return String.format(Locale.ROOT, "sightings=%d suspects=%d lowCred=%d clues=%d",
                 sightings.size(),
                 seenKillers.values().stream().filter(s -> s.untilTick >= now).count(),
-                credibility.values().stream().filter(c -> c < 0.8f).count());
+                credibility.values().stream().filter(c -> c < 0.8f).count(),
+                clues.size());
     }
 
     public Optional<Sighting> latestSighting(UUID playerId) {
@@ -229,6 +245,7 @@ public class BotMemory {
                     other.getUuid(), other.getName().getString(), other.getPos(), now, knife, gun));
             if (knife) {
                 reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
+                addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.7f);
                 cleanSightings.remove(other.getUuid());
             } else {

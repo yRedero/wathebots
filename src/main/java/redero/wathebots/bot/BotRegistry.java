@@ -129,7 +129,19 @@ public class BotRegistry {
      * Fill the lobby with n randomly named bots scattered around WATHE's lobby spawn point.
      */
     public int fill(int count) {
-        List<String> pool = new ArrayList<>(redero.wathebots.config.BotConfig.get().botNames);
+        return fillFromPool(redero.wathebots.config.BotConfig.get().botNames, count);
+    }
+
+    /**
+     * Fill the lobby with n bots using real Mojang-verified Minecraft account names
+     * (Carpet automatically resolves their real skins).
+     */
+    public int fillReal(int count) {
+        return fillFromPool(redero.wathebots.config.BotConfig.get().realAccountNames, count);
+    }
+
+    private int fillFromPool(List<String> sourcePool, int count) {
+        List<String> pool = new ArrayList<>(sourcePool);
         Collections.shuffle(pool, random);
         int spawned = 0;
         for (String name : pool) {

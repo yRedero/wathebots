@@ -48,6 +48,9 @@ public final class BotsCommand {
                 .then(literal("fill")
                         .then(CommandManager.argument("count", IntegerArgumentType.integer(1, 64))
                                 .executes(BotsCommand::fill)))
+                .then(literal("fillreal")
+                        .then(CommandManager.argument("count", IntegerArgumentType.integer(1, 32))
+                                .executes(BotsCommand::fillReal)))
                 .then(literal("remove")
                         .then(CommandManager.argument("target", StringArgumentType.word())
                                 .executes(BotsCommand::remove)))
@@ -66,6 +69,9 @@ public final class BotsCommand {
                                                         .executes(ctx -> gotoCmd(ctx, false))
                                                         .then(literal("roof")
                                                                 .executes(ctx -> gotoCmd(ctx, true))))))))
+                .then(literal("roof")
+                        .then(CommandManager.argument("name", StringArgumentType.word())
+                                .executes(BotsCommand::roofCmd)))
                 .then(literal("nav")
                         .executes(BotsCommand::navStats)
                         .then(literal("rebuild").executes(BotsCommand::navRebuild))
@@ -97,6 +103,15 @@ public final class BotsCommand {
         int count = IntegerArgumentType.getInteger(context, "count");
         int spawned = registry.fill(count);
         context.getSource().sendFeedback(() -> Text.literal("Spawning " + spawned + "/" + count + " bots..."), false);
+        return spawned;
+    }
+
+    private static int fillReal(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        int count = IntegerArgumentType.getInteger(context, "count");
+        int spawned = registry.fillReal(count);
+        context.getSource().sendFeedback(() -> Text.literal("Spawning " + spawned + "/" + count + " real-account bots..."), false);
         return spawned;
     }
 
@@ -187,6 +202,31 @@ public final class BotsCommand {
         controller.forceGoto(new net.minecraft.util.math.Vec3d(x + 0.5, y, z + 0.5), allowRoof);
         context.getSource().sendFeedback(() -> Text.literal(
                 controller.name + " heading to (" + x + ", " + y + ", " + z + ")" + (allowRoof ? " [roof]" : "")), false);
+        return 1;
+    }
+
+    private static int roofCmd(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        String name = StringArgumentType.getString(context, "name");
+        BotController controller = registry.byName(name);
+        if (controller == null) {
+            context.getSource().sendError(Text.literal("No bot named '" + name + "'."));
+            return 0;
+        }
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) {
+            context.getSource().sendError(Text.literal("Nav grid not ready yet (start a round first)."));
+            return 0;
+        }
+        BlockPos roof = grid.nearestRoofFrom(controller.bot.getBlockPos());
+        if (roof == null) {
+            context.getSource().sendError(Text.literal("No roof cells found in nav grid."));
+            return 0;
+        }
+        controller.forceGoto(new net.minecraft.util.math.Vec3d(roof.getX() + 0.5, roof.getY(), roof.getZ() + 0.5), true);
+        context.getSource().sendFeedback(() -> Text.literal(
+                controller.name + " heading to roof at (" + roof.getX() + ", " + roof.getY() + ", " + roof.getZ() + ")"), false);
         return 1;
     }
 

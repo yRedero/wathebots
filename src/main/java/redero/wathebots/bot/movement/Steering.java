@@ -68,6 +68,7 @@ public class Steering {
     private float yieldStrafe;
     private int peaceSignTicks;
     private int doorCooldownTicks;
+    private BlockPos pendingCloseCabinDoor;
     private int gaitTick;
     private float gaitAmplitude;
     private float backoffStrafe;
@@ -329,7 +330,27 @@ public class Steering {
                 if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
                     actionPack.start(ActionType.USE, Action.once());
                     doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                    if (bot.getServerWorld().getBlockState(d).getBlock() instanceof SmallDoorBlock) {
+                        pendingCloseCabinDoor = d;
+                    }
                 }
+            }
+        }
+
+        // Close cabin door behind us once we have stepped through it (1.6–3.2 blocks past)
+        if (pendingCloseCabinDoor != null && doorCooldownTicks == 0) {
+            double dSq = bot.squaredDistanceTo(pendingCloseCabinDoor.toCenterPos());
+            if (dSq > 3.5 * 3.5) {
+                pendingCloseCabinDoor = null;
+            } else if (dSq >= 1.6 * 1.6) {
+                BlockState st = bot.getServerWorld().getBlockState(pendingCloseCabinDoor);
+                if (st.getBlock() instanceof SmallDoorBlock && st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+                    setDesiredLookAt(pendingCloseCabinDoor.toCenterPos());
+                    applySmoothLook(ALERT_TURN_SPEED);
+                    actionPack.start(ActionType.USE, Action.once());
+                    doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                }
+                pendingCloseCabinDoor = null;
             }
         }
 

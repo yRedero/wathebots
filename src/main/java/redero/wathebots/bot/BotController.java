@@ -544,7 +544,19 @@ public class BotController {
     }
 
     public boolean canUseRoof() {
-        return role != null && role.canUseKiller();
+        if (role == null || !role.canUseKiller()) return false;
+        // Killers make sure no non-teammate witnesses are watching before heading onto the roof
+        ServerWorld world = bot.getServerWorld();
+        var game = GameWorldComponent.KEY.get(world);
+        var killers = game.getAllKillerTeamPlayers();
+        for (ServerPlayerEntity other : world.getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (killers.contains(other.getUuid())) continue;
+            if (other.squaredDistanceTo(bot) <= 14.0 * 14.0 && other.canSee(bot)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

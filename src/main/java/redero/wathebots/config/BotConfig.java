@@ -29,6 +29,14 @@ public class BotConfig {
             "Montgomery", "Nellie", "Otis", "Pearl", "Rufus", "Susanna", "Tommy",
             "Wilhelmina", "Agatha", "Boris", "Cornelius", "Delia"
     );
+    /** Curated pool of real Mojang-verified Minecraft usernames (Carpet fetches their real skins). */
+    public List<String> realAccountNames = List.of(
+            "doctor4t", "Grian", "MumboJumbo", "Etho", "Docm77", "Xisuma", "BdoubleO100",
+            "GoodTimesWithScar", "PearlescentMoon", "GeminiTay", "Smallishbeans", "SolidarityGaming",
+            "ImpulseSV", "Tango", "Skizzleman", "Zedaph", "Keralis", "Welsknight", "cubfan135",
+            "FalseSymmetry", "ZombieCleo", "Stressmonster101", "Rendog", "iJevin", "VintageBeef",
+            "Hypnotizd", "xBCrafted", "JoeHills", "CaptainSparklez", "AntVenom", "Ilmango", "gnembon"
+    );
     public int defaultFillCount = 8;
     /** how far (blocks) bots scatter inside the ready area */
     public double spawnScatter = 3.0;

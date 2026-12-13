@@ -322,6 +322,23 @@ public final class TrainNavGrid {
         return best;
     }
 
+    /** Find the nearest {@link #F_ROOF} walkable cell to {@code from} (for roof routing & /wathebots roof). */
+    public BlockPos nearestRoofFrom(BlockPos from) {
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int idx = 0; idx < cells.length; idx++) {
+            byte f = cells[idx];
+            if ((f & F_WALKABLE) == 0 || (f & F_ROOF) == 0) continue;
+            BlockPos p = posOf(idx);
+            double dSq = p.getSquaredDistance(from);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = p;
+            }
+        }
+        return best;
+    }
+
     private void sampleColumn(ServerWorld world, int x, int z) {
         for (int y = minY; y < minY + sy; y++) {
             BlockPos feet = new BlockPos(x, y, z);
