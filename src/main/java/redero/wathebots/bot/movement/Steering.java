@@ -133,6 +133,10 @@ public class Steering {
         this.wpProgressTicks = 0;
     }
 
+    public void clearPendingDoorClose() {
+        this.pendingCloseCabinDoor = null;
+    }
+
     public boolean hasWaypoints() {
         return waypoints != null;
     }
@@ -426,7 +430,10 @@ public class Steering {
                 if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
                     actionPack.start(ActionType.USE, Action.once());
                     doorCooldownTicks = DOOR_COOLDOWN_TICKS;
-                    if (bot.getServerWorld().getBlockState(d).getBlock() instanceof SmallDoorBlock) {
+                    BlockState opened = bot.getServerWorld().getBlockState(d);
+                    // Only close interior cabin doors behind us — never close exterior vestibule doors!
+                    if (opened.getBlock() instanceof SmallDoorBlock
+                            && !(opened.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock)) {
                         pendingCloseCabinDoor = d;
                     }
                 }

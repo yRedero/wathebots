@@ -158,6 +158,17 @@ public class InnocentBehavior implements RoleBehavior {
                     }
                     ctx.memory.markBodyInvestigated(inspectingBody.getUuid());
                     inspectingBody = null;
+                    // After finding a fresh body, try to find the known vigilante to warn them!
+                    if (!skeleton) {
+                        ctx.memory.knownVigilanteId().ifPresent(vigId -> {
+                            ServerPlayerEntity vig = bot.getServerWorld().getServer().getPlayerManager().getPlayer(vigId);
+                            if (vig != null && vig.isAlive() && !vig.isSpectator()) {
+                                ctx.moveTo(vig.getPos(), true);
+                            } else {
+                                ctx.memory.knownVigilantePos().ifPresent(pos -> ctx.moveTo(pos, true));
+                            }
+                        });
+                    }
                 }
                 return;
             } else if (bot.squaredDistanceTo(inspectingBody) <= BODY_APPROACH_SQ) {

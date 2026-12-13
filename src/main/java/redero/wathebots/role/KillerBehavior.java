@@ -196,7 +196,7 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        ServerPlayerEntity target = resolveTarget(bot);
+        ServerPlayerEntity target = resolveTarget(ctx);
         if (target == null) {
             holsterKnife(bot);
             // Process-of-elimination sweep: head toward the least-recently-visited car segment
@@ -414,7 +414,8 @@ public class KillerBehavior implements RoleBehavior {
         return result;
     }
 
-    private ServerPlayerEntity resolveTarget(ServerPlayerEntity bot) {
+    private ServerPlayerEntity resolveTarget(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
         ServerWorld world = bot.getServerWorld();
         if (targetId != null) {
             ServerPlayerEntity existing = world.getServer().getPlayerManager().getPlayer(targetId);
@@ -423,6 +424,8 @@ public class KillerBehavior implements RoleBehavior {
             }
             targetId = null;
         }
+
+        UUID knownVig = ctx.memory.knownVigilanteId().orElse(null);
 
         // Prefer isolated targets (fewer nearby players)
         ServerPlayerEntity best = null;
@@ -437,6 +440,10 @@ public class KillerBehavior implements RoleBehavior {
                 if (other.distanceTo(candidate) < WITNESS_RANGE) nearby++;
             }
             double score = dist + nearby * 18.0;
+            // Avoid the known vigilante (strongly deprioritize unless desperate/isolated!)
+            if (knownVig != null && candidate.getUuid().equals(knownVig)) {
+                score += 35.0;
+            }
             // Teammate opportunity: prioritize a civilian currently near a killer teammate (double-team!)
             for (UUID mateId : teammates) {
                 ServerPlayerEntity mate = world.getServer().getPlayerManager().getPlayer(mateId);

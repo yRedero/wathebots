@@ -741,6 +741,7 @@ public class BotController {
         TrainNavGrid.RoofRoute route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
         if (route == null) return false;
         if (bot.hasVehicle()) bot.stopRiding();
+        steering.clearPendingDoorClose();
         seated = false;
         targetSeat = null;
         pauseTicks = 0;
@@ -861,7 +862,8 @@ public class BotController {
                 double dz = outsideHug.z - bot.getZ();
                 if (dx * dx + dz * dz <= 0.35 * 0.35) {
                     steering.holdStill();
-                    roofPhase = roofAmbushOnly ? RoofPhase.AMBUSH_LEDGE : RoofPhase.SLIDE_TO_LADDER;
+                    // Always slide 1 block to the side beside the solid wall (never hide straight in front of the open door!)
+                    roofPhase = RoofPhase.SLIDE_TO_LADDER;
                     roofTimerTicks = 0;
                     return;
                 }
@@ -871,7 +873,8 @@ public class BotController {
                 double dx = ladderHug.x - bot.getX();
                 double dz = ladderHug.z - bot.getZ();
                 if (dx * dx + dz * dz <= 0.40 * 0.40) {
-                    roofPhase = RoofPhase.CLIMB_LADDER;
+                    steering.holdStill();
+                    roofPhase = roofAmbushOnly ? RoofPhase.AMBUSH_LEDGE : RoofPhase.CLIMB_LADDER;
                     roofTimerTicks = 0;
                     return;
                 }
@@ -926,17 +929,35 @@ public class BotController {
             case AMBUSH_LEDGE -> {
                 steering.holdStill();
                 steering.face(doorCenter);
-                // If an enemy investigates the open door within 3.2b, attack!
+                // Tucked beside the doorway on the outside bar: ambush lone investigators,
+                // or escape straight up the ladder to the roof if a group arrives!
                 if (role != null && role.canUseKiller()) {
-                    for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+                    var world = bot.getServerWorld();
+                    var killers = GameWorldComponent.KEY.get(world).getAllKillerTeamPlayers();
+                    int nearbyEnemies = 0;
+                    ServerPlayerEntity loneTarget = null;
+                    for (ServerPlayerEntity other : world.getPlayers()) {
                         if (other == bot || !other.isAlive() || other.isSpectator()) continue;
-                        if (GameWorldComponent.KEY.get(bot.getServerWorld()).getAllKillerTeamPlayers().contains(other.getUuid())) continue;
-                        if (other.squaredDistanceTo(bot) <= 3.2 * 3.2 && bot.canSee(other)) {
-                            if (redero.wathebots.game.WatheActions.tryStab(bot, other)
-                                    || redero.wathebots.game.WatheActions.tryShoot(bot, other)) {
-                                abortRoofRoute();
-                                return;
-                            }
+                        if (killers.contains(other.getUuid())) continue;
+                        double dSq = other.squaredDistanceTo(bot);
+                        if (dSq <= 4.5 * 4.5 && bot.canSee(other)) {
+                            nearbyEnemies++;
+                            if (dSq <= 3.2 * 3.2) loneTarget = other;
+                        }
+                    }
+                    if (nearbyEnemies >= 2) {
+                        // Too many investigators — escape up the ladder to the roof!
+                        roofAmbushOnly = false;
+                        roofPhase = RoofPhase.CLIMB_LADDER;
+                        roofTimerTicks = 0;
+                        LOGGER.info("[wathebots] {} ambush spotted {} players — escaping up ladder to roof!", name, nearbyEnemies);
+                        return;
+                    }
+                    if (loneTarget != null) {
+                        if (redero.wathebots.game.WatheActions.tryStab(bot, loneTarget)
+                                || redero.wathebots.game.WatheActions.tryShoot(bot, loneTarget)) {
+                            abortRoofRoute();
+                            return;
                         }
                     }
                 }
@@ -948,6 +969,7 @@ public class BotController {
     /** Debug/command hook: force this bot to path immediately to {@code goal}. */
     public void forceGoto(Vec3d goal, boolean allowRoof) {
         if (bot.hasVehicle()) bot.stopRiding();
+        steering.clearPendingDoorClose();
         seated = false;
         targetSeat = null;
         pauseTicks = 0;
@@ -1195,9 +1217,10 @@ public class BotController {
                 if (!bot.canSee(other)) continue;
                 steering.face(other.getEyePos());
                 if (random.nextFloat() < 0.35f + personality.socialness * 0.45f) {
-                    if (!memory.isSuspectedKiller(other.getUuid(), bot.getServerWorld().getTime())
-                            && random.nextFloat() < 0.45f) {
-                        steering.triggerHeadNod();
+                    if (!memory.isSuspectedKiller(other.getUuid(), bot.getServerWorld().getTime())) {
+                        if (random.nextFloat() < 0.45f) steering.triggerHeadNod();
+                        // Peaceful small-talk together builds a clean alibi vouch!
+                        memory.recordVouch(other.getUuid());
                     }
                     String otherName = other.getName().getString();
                     String detail = seated ? "chatting while seated" : "small talk";

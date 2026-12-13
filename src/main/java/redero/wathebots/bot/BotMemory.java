@@ -53,6 +53,11 @@ public class BotMemory {
     private final Deque<PairObservation> pairs = new ArrayDeque<>();
     private final Set<UUID> investigatedBodies = new HashSet<>();
     private PlayerBodyEntity nearestUnseenBody;
+    /** Known vigilante (spotted holding a gun) for role-specific reactions. */
+    private UUID knownVigilanteId;
+    private String knownVigilanteName;
+    private Vec3d knownVigilantePos;
+    private long knownVigilanteTick;
 
     public void reset() {
         sightings.clear();
@@ -65,6 +70,27 @@ public class BotMemory {
         pairs.clear();
         investigatedBodies.clear();
         nearestUnseenBody = null;
+        knownVigilanteId = null;
+        knownVigilanteName = null;
+        knownVigilantePos = null;
+        knownVigilanteTick = 0;
+    }
+
+    public Optional<UUID> knownVigilanteId() {
+        return Optional.ofNullable(knownVigilanteId);
+    }
+
+    public Optional<String> knownVigilanteName() {
+        return Optional.ofNullable(knownVigilanteName);
+    }
+
+    public Optional<Vec3d> knownVigilantePos() {
+        return Optional.ofNullable(knownVigilantePos);
+    }
+
+    public void recordVouch(UUID playerId) {
+        cleanSightings.merge(playerId, 2, Integer::sum);
+        adjustTrust(playerId, 0.08f);
     }
 
     /** Return the most recent player seen alone/close with {@code victimId} within {@code maxAgeTicks}. */
@@ -313,6 +339,16 @@ public class BotMemory {
 
             sightings.put(other.getUuid(), new Sighting(
                     other.getUuid(), other.getName().getString(), other.getPos(), now, knife, gun));
+            if (gun && !knife) {
+                if (!other.getUuid().equals(knownVigilanteId)) {
+                    addClue("SAW_VIGILANTE", other.getName().getString(), "x=" + other.getBlockX(), now, 0.90f);
+                }
+                knownVigilanteId = other.getUuid();
+                knownVigilanteName = other.getName().getString();
+                knownVigilantePos = other.getPos();
+                knownVigilanteTick = now;
+                adjustTrust(other.getUuid(), 0.20f);
+            }
             if (knife) {
                 reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
                 addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
