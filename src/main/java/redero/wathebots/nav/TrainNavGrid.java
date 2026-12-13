@@ -9,6 +9,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.util.shape.VoxelShapes;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +55,8 @@ public final class TrainNavGrid {
     public static final byte F_CORRIDOR = 4;
     public static final byte F_FURNITURE = 8;
     public static final byte F_STEP = 16;
+    /** Exterior/roof/ladder cells (y above main interior deck): gated per-role in A*. */
+    public static final byte F_ROOF = 32;
 
     private static final int MAX_HEIGHT = 18;
     private static final long MAX_CELLS = 600_000L;
@@ -222,6 +225,11 @@ public final class TrainNavGrid {
      * {@code maxDist}). Returns {@code null} if components aren't ready yet.
      */
     public BlockPos randomReachableFrom(BlockPos from, double minDist, double maxDist, java.util.Random random) {
+        return randomReachableFrom(from, minDist, maxDist, false, random);
+    }
+
+    public BlockPos randomReachableFrom(BlockPos from, double minDist, double maxDist,
+                                        boolean allowRoof, java.util.Random random) {
         int[] comp = this.components;
         if (comp == null) return null;
         BlockPos start = nearestWalkable(from, 3);
@@ -238,6 +246,7 @@ public final class TrainNavGrid {
         for (int idx = 0; idx < cells.length; idx++) {
             if (comp[idx] != myComp) continue;
             if ((cells[idx] & F_WALKABLE) == 0) continue; // prefer floor cells, not stopping inside doorways
+            if (!allowRoof && (cells[idx] & F_ROOF) != 0) continue;
             BlockPos p = posOf(idx);
             double dSq = p.getSquaredDistance(start);
             if (dSq >= minSq && dSq <= maxSq) {
@@ -272,12 +281,16 @@ public final class TrainNavGrid {
             }
 
             BlockPos headPos = feet.up();
-            if (!world.getBlockState(headPos).getCollisionShape(world, headPos).isEmpty()) continue;
-
+            VoxelShape headShape = world.getBlockState(headPos).getCollisionShape(world, headPos);
             VoxelShape feetShape = state.getCollisionShape(world, feet);
             boolean standPartial = !feetShape.isEmpty()
                     && feetShape.getBoundingBox().maxY <= STANDABLE_MAX_Y;
-            if (!feetShape.isEmpty() && !standPartial) continue;
+            if (!feetShape.isEmpty() && !standPartial) {
+                // Allow thin side-lining panels (e.g. ebony_panel) when a 0.6-wide player hitbox still fits
+                if (!fitsPlayerBox(feetShape, headShape)) continue;
+            } else if (!headShape.isEmpty() && !fitsPlayerBox(VoxelShapes.empty(), headShape)) {
+                continue;
+            }
 
             boolean stepSupport;
             if (standPartial) {
@@ -295,6 +308,7 @@ public final class TrainNavGrid {
 
             byte flags = F_WALKABLE;
             if (stepSupport) flags |= F_STEP;
+            if (y >= minY + 9) flags |= F_ROOF; // roof/upper exterior band (e.g. y>=127 when playArea minY=118)
             if (isCorridor(world, x, y, z)) {
                 flags |= F_CORRIDOR;
                 corridorCount++;
@@ -312,6 +326,35 @@ public final class TrainNavGrid {
         if (shape.isEmpty()) return false;
         double maxY = shape.getBoundingBox().maxY;
         return maxY > 0 && maxY <= STEP_SUPPORT_MAX_Y;
+    }
+
+    /**
+     * Check whether a vanilla player hitbox (0.6×1.8) fits anywhere horizontally inside
+     * the cell without intersecting thin side panels or ledges (offsets tested: center + ±0.2).
+     */
+    private static boolean fitsPlayerBox(VoxelShape feetShape, VoxelShape headShape) {
+        double half = 0.29;
+        double[] offsets = {0.0, -0.18, 0.18};
+        for (double ox : offsets) {
+            for (double oz : offsets) {
+                Box feetBox = new Box(0.5 + ox - half, 0.05, 0.5 + oz - half,
+                        0.5 + ox + half, 0.99, 0.5 + oz + half);
+                Box headBox = new Box(0.5 + ox - half, 0.01, 0.5 + oz - half,
+                        0.5 + ox + half, 0.80, 0.5 + oz + half);
+                if (!intersects(feetShape, feetBox) && !intersects(headShape, headBox)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean intersects(VoxelShape shape, Box box) {
+        if (shape.isEmpty()) return false;
+        for (Box part : shape.getBoundingBoxes()) {
+            if (part.intersects(box)) return true;
+        }
+        return false;
     }
 
     /** tight hallway: solid-ish collision on two opposite sides */

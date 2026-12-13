@@ -151,10 +151,12 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        // Stalk toward the target with knife hidden
+        // Stalk toward the target with knife hidden (using A* pathing via moveTo)
         holsterKnife(bot);
         reactionTicks = 0;
-        ctx.steering.setTarget(target.getPos(), dist > 10.0 && ctx.personality.aggression > 0.5f);
+        if (!ctx.steering.hasTarget() || ctx.steering.target().squaredDistanceTo(target.getPos()) > 9.0) {
+            ctx.moveTo(target.getPos(), dist > 10.0 && ctx.personality.aggression > 0.5f);
+        }
         ctx.steering.tick();
     }
 

@@ -335,7 +335,7 @@ public class BotController {
                     Optional<Vec3d> target = Optional.empty();
                     TrainNavGrid grid = NavGridManager.get();
                     if (grid != null && grid.isComplete()) {
-                        BlockPos reachable = grid.randomReachableFrom(bot.getBlockPos(), 10.0, 48.0, random);
+                        BlockPos reachable = grid.randomReachableFrom(bot.getBlockPos(), 10.0, 48.0, canUseRoof(), random);
                         if (reachable != null) {
                             target = Optional.of(new Vec3d(reachable.getX() + 0.5, reachable.getY(), reachable.getZ() + 0.5));
                         }
@@ -392,6 +392,30 @@ public class BotController {
      * A* path over the train nav grid when the goal is far; the waypoints take over
      * steering as soon as the search result lands (see {@link #onPathResult}).
      */
+    public boolean canUseRoof() {
+        return role != null && role.canUseKiller();
+    }
+
+    /**
+     * React to a nearby sound (crowbar jamming a door, gunshot, etc.), gated by
+     * personality traits so different bots turn, investigate, or shrug it off.
+     */
+    public void hearNoise(Vec3d pos, String reason, float loudness) {
+        if (!bot.isAlive() || bot.isSpectator() || phase != BotPhase.IN_GAME) return;
+        float interest = loudness * (0.35f + personality.curiosity * 0.45f + personality.caution * 0.2f);
+        if (personality.quirk == BotPersonality.Quirk.NOSY) interest += 0.25f;
+        if (personality.quirk == BotPersonality.Quirk.PARANOID) interest += 0.2f;
+        if (personality.quirk == BotPersonality.Quirk.CALM) interest -= 0.25f;
+        if (random.nextFloat() >= Math.min(0.95f, Math.max(0.1f, interest))) return;
+
+        // Always glance toward the sound smoothly
+        steering.face(pos);
+        // Curious/alert bots (not killers sneaking around) may walk over to inspect loud sounds
+        if (!canUseRoof() && !seated && random.nextFloat() < (0.25f + personality.curiosity * 0.45f)) {
+            moveTo(pos, false);
+        }
+    }
+
     public void moveTo(Vec3d goal, boolean allowSprint) {
         steering.setTarget(goal, allowSprint);
         navGoal = null;
@@ -399,7 +423,7 @@ public class BotController {
         if (grid == null || bot.squaredDistanceTo(goal) < 14.0 * 14.0) return; // short hop: direct steering suffices
         navGoal = AsyncPathfinder.request(bot.getUuid(), grid,
                 BlockPos.ofFloored(bot.getPos()), BlockPos.ofFloored(goal),
-                collectKeyNames(), doorsUnlockable());
+                collectKeyNames(), doorsUnlockable(), canUseRoof());
     }
 
     /** Drain hook from BotRegistry: apply the path only if it still matches our current goal. */

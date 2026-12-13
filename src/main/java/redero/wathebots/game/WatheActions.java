@@ -19,6 +19,7 @@ import net.minecraft.network.packet.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
+import redero.wathebots.bot.BotRegistry;
 
 import java.util.function.Predicate;
 
@@ -95,6 +96,8 @@ public final class WatheActions {
         new GunShootPayload.Receiver().receive(
                 new GunShootPayload(target.getId()),
                 new BotContext(shooter));
+        BotRegistry.broadcastNoise(shooter.getServerWorld(), shooter.getPos(), 32.0,
+                shooter.getUuid(), "gunshot", 1.0f);
         LOGGER.info("[wathebots] {} shot at {}", shooter.getName().getString(), target.getName().getString());
         return true;
     }
@@ -112,6 +115,8 @@ public final class WatheActions {
         new GunShootPayload.Receiver().receive(
                 new GunShootPayload(-1),
                 new BotContext(shooter));
+        BotRegistry.broadcastNoise(shooter.getServerWorld(), shooter.getPos(), 32.0,
+                shooter.getUuid(), "gunshot", 0.9f);
         LOGGER.info("[wathebots] {} missed a shot at {}", shooter.getName().getString(), intendedName);
         return true;
     }

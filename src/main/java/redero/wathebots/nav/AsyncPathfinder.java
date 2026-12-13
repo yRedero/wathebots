@@ -49,7 +49,8 @@ public final class AsyncPathfinder {
     private static final int[][] DIRS = buildDirs();
 
     public record Job(UUID botId, long generation, TrainNavGrid grid,
-                      BlockPos from, BlockPos to, Set<String> keys, boolean doorsUnlockable) {}
+                      BlockPos from, BlockPos to, Set<String> keys,
+                      boolean doorsUnlockable, boolean allowRoof) {}
 
     public record PathResult(UUID botId, long generation, BlockPos goal,
                              List<BlockPos> path, boolean complete, long micros) {}
@@ -81,6 +82,11 @@ public final class AsyncPathfinder {
      */
     public static BlockPos request(UUID botId, TrainNavGrid grid, BlockPos from, BlockPos to,
                                    Collection<String> keyNames, boolean doorsUnlockable) {
+        return request(botId, grid, from, to, keyNames, doorsUnlockable, false);
+    }
+
+    public static BlockPos request(UUID botId, TrainNavGrid grid, BlockPos from, BlockPos to,
+                                   Collection<String> keyNames, boolean doorsUnlockable, boolean allowRoof) {
         ensureStarted();
         REQUESTS.incrementAndGet();
         BlockPos a = grid.nearestWalkable(from, 3);
@@ -89,7 +95,7 @@ public final class AsyncPathfinder {
         long gen = GEN.incrementAndGet();
         LATEST_GEN.put(botId, gen);
         IN_FLIGHT.add(botId);
-        JOBS.add(new Job(botId, gen, grid, a, b, Set.copyOf(keyNames), doorsUnlockable));
+        JOBS.add(new Job(botId, gen, grid, a, b, Set.copyOf(keyNames), doorsUnlockable, allowRoof));
         return b;
     }
 
@@ -208,6 +214,7 @@ public final class AsyncPathfinder {
                 if (!grid.contains(nx, ny, nz)) continue;
                 byte dstFlags = grid.flagsAt(nx, ny, nz);
                 if ((dstFlags & (TrainNavGrid.F_WALKABLE | TrainNavGrid.F_DOOR)) == 0) continue;
+                if (!job.allowRoof() && (dstFlags & TrainNavGrid.F_ROOF) != 0) continue;
 
                 // locked-door gating (doors are portals; key name decides)
                 if ((dstFlags & TrainNavGrid.F_DOOR) != 0) {

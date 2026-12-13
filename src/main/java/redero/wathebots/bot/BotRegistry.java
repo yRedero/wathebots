@@ -60,6 +60,21 @@ public class BotRegistry {
         return reg != null && entity != null && reg.byUuid.containsKey(entity.getUuid());
     }
 
+    /** Notify nearby bots of an audible world event (gunshot, crowbar jamming a door, etc.). */
+    public static void broadcastNoise(ServerWorld world, Vec3d pos, double radius,
+                                      UUID sourceId, String reason, float loudness) {
+        BotRegistry reg = instance;
+        if (reg == null) return;
+        double rSq = radius * radius;
+        for (BotController controller : reg.bots.values()) {
+            if (controller.bot.getWorld() != world) continue;
+            if (sourceId != null && controller.bot.getUuid().equals(sourceId)) continue;
+            if (controller.bot.squaredDistanceTo(pos) <= rSq) {
+                controller.hearNoise(pos, reason, loudness);
+            }
+        }
+    }
+
     public Collection<BotController> all() {
         return Collections.unmodifiableCollection(bots.values());
     }
