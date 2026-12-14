@@ -142,11 +142,15 @@ public class InnocentBehavior implements RoleBehavior {
                             bot, inspectingBody.getPos(), skeleton ? 4.5 : 7.5);
                     if (nearby.isPresent()) {
                         ServerPlayerEntity suspect = nearby.get();
-                        float conf = p.quirk == BotPersonality.Quirk.PARANOID ? 0.65f : 0.42f;
-                        if (skeleton) conf *= 0.6f; // late discovery → less sure the person there did it
+                        float conf = p.quirk == BotPersonality.Quirk.PARANOID ? 0.78f : 0.62f;
+                        if (skeleton) conf *= 0.55f; // late discovery → less sure the person there did it
+                        long ttl = skeleton ? 20L * 45L : 20L * 120L;
                         ctx.memory.reportSuspicion(
                                 suspect.getUuid(), skeleton ? "near_old_body" : "near_body", conf,
-                                now + 20L * 30L);
+                                now + ttl);
+                        if (!skeleton) {
+                            ctx.memory.penalizeCredibility(suspect.getUuid(), 0.35f);
+                        }
                         if (!skeleton && ctx.random.nextFloat() < 0.7f) {
                             BotReportBus.reportSighting(
                                     ctx,
@@ -164,7 +168,7 @@ public class InnocentBehavior implements RoleBehavior {
                             float retraceConf = (p.quirk == BotPersonality.Quirk.PARANOID ? 0.62f : 0.48f)
                                     * (0.7f + p.curiosity * 0.3f);
                             ctx.memory.reportSuspicion(
-                                    s.playerId(), "left_crime_scene", retraceConf, now + 20L * 35L);
+                                    s.playerId(), "left_crime_scene", retraceConf, now + 20L * 90L);
                         }
                         // Paired-disappearance clue: if we know the victim's owner, check who they were last seen alone with
                         java.util.UUID victimId = inspectingBody.getPlayerUuid();
@@ -172,7 +176,7 @@ public class InnocentBehavior implements RoleBehavior {
                             ctx.memory.lastSeenWith(victimId, now, 20L * 45L).ifPresent(pair -> {
                                 java.util.UUID partnerId = pair.a().equals(victimId) ? pair.b() : pair.a();
                                 String partnerName = pair.a().equals(victimId) ? pair.nameB() : pair.nameA();
-                                ctx.memory.reportSuspicion(partnerId, "paired_last_seen", 0.65f, now + 20L * 45L);
+                                ctx.memory.reportSuspicion(partnerId, "paired_last_seen", 0.65f, now + 20L * 120L);
                                 ctx.memory.addClue("PAIRED_LAST_SEEN", partnerName, "victim=" + victimId, now, 0.65f);
                                 ctx.steering.triggerHeadShake();
                             });

@@ -152,6 +152,7 @@ public final class PersuasionEngine {
         float score = 0.0f;
         score += 0.34f * speakerTrust * speakerCred;
         score += 0.56f * targetSus;
+        if (targetSus >= 0.60f) score += 0.08f; // witnessed body/exterior/contraband evidence
         if (pressedAgain) score += 0.12f;
         score -= Math.min(0.28f, targetClean * 0.06f);
         score -= Math.max(0.0f, targetTrust - 0.50f) * 0.35f;

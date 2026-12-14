@@ -222,6 +222,7 @@ public final class SpeechNlu {
         // ---- responder routing (P5b A.2/A.3)
         Set<UUID> handled = new HashSet<>();
         BotController namedResponder = null;
+        UUID primaryAddressedId = null;
         boolean reactionOnly = false;
 
         if (resolved.primary() != null) {
@@ -229,10 +230,12 @@ public final class SpeechNlu {
             if (primaryBot != null && primaryBot.isAlive()
                     && primaryBot.bot.getWorld() == speaker.getWorld()
                     && !primaryBot.bot.getUuid().equals(speaker.getUuid())) {
-                handled.add(primaryBot.bot.getUuid());
+                primaryAddressedId = primaryBot.bot.getUuid();
                 if (listeners.contains(primaryBot)) {
+                    // Defer adding to `handled` until gaslight / Item-7 persuasion / speakToSpeaker consumes them (P5B3 F3)
                     namedResponder = primaryBot;
                 } else {
+                    handled.add(primaryAddressedId);
                     double dSq = primaryBot.bot.squaredDistanceTo(speaker);
                     double twoR = baseRange * NAME_REACTION_RANGE_MULT;
                     if (dSq <= twoR * twoR && isWhisper == false) {
@@ -265,7 +268,7 @@ public final class SpeechNlu {
         if (!resolved.mentioned().isEmpty()) {
             for (ServerPlayerEntity subject : resolved.mentioned()) {
                 if (subject == speaker) continue;
-                if (handled.contains(subject.getUuid())) continue; // self-mention → Lane-C alibi path
+                if (subject.getUuid().equals(primaryAddressedId) || handled.contains(subject.getUuid())) continue; // self-mention → Lane-C alibi path
                 long last = LAST_TESTIMONY.getOrDefault(subject.getUuid(), Long.MIN_VALUE / 4);
                 if (now - last < TESTIMONY_COOLDOWN_TICKS) continue;
                 WitnessPick pick = findWitness(registry, listeners, subject, speaker, now);

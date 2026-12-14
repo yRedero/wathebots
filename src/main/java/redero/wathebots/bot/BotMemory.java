@@ -43,8 +43,13 @@ public class BotMemory {
     private final Map<UUID, Float> credibility = new HashMap<>();
     /** Personal trust in [0.0, 1.0]: governs who a bot is willing to confide reports to. */
     private final Map<UUID, Float> trust = new HashMap<>();
+    /** Rate-limit clean sighting accrual (P5B3 F4): max 1 per 15 s, capped at 12. */
+    private static final long CLEAN_SIGHTING_INTERVAL_TICKS = 20L * 15L;
+    private static final int MAX_CLEAN_SIGHTINGS = 12;
+
     /** Tracks how many recent clean (no-knife) sightings we have of each player. */
     private final Map<UUID, Integer> cleanSightings = new HashMap<>();
+    private final Map<UUID, Long> lastCleanSightingTick = new HashMap<>();
     /** Car X-segment (~24 blocks) -> last tick visited (for process-of-elimination sweeps). */
     private final Map<Integer, Long> visitedSegments = new HashMap<>();
     /** Rolling buffer of structured clues (capped at 12) for future speech/deduction. */
@@ -65,6 +70,7 @@ public class BotMemory {
         credibility.clear();
         trust.clear();
         cleanSightings.clear();
+        lastCleanSightingTick.clear();
         visitedSegments.clear();
         clues.clear();
         pairs.clear();
@@ -89,7 +95,8 @@ public class BotMemory {
     }
 
     public void recordVouch(UUID playerId) {
-        cleanSightings.merge(playerId, 2, Integer::sum);
+        int next = Math.min(MAX_CLEAN_SIGHTINGS, cleanSightings.getOrDefault(playerId, 0) + 2);
+        cleanSightings.put(playerId, next);
         adjustTrust(playerId, 0.08f);
     }
 
@@ -189,6 +196,16 @@ public class BotMemory {
                     Math.max(untilTick, existing == null ? 0L : existing.untilTick)));
         }
         adjustTrust(playerId, -0.30f * confidence);
+        // P5B3 F4: meaningful suspicion erases or sharply decays stale clean-sighting bias
+        if (confidence >= 0.60f) {
+            cleanSightings.remove(playerId);
+            lastCleanSightingTick.remove(playerId);
+        } else if (confidence >= 0.38f) {
+            int cur = cleanSightings.getOrDefault(playerId, 0);
+            int decayed = Math.max(0, (cur / 2) - 1);
+            if (decayed == 0) cleanSightings.remove(playerId);
+            else cleanSightings.put(playerId, decayed);
+        }
     }
 
     public float getTrust(UUID playerId) {
@@ -362,9 +379,16 @@ public class BotMemory {
                 penalizeCredibility(other.getUuid(), 0.55f);
                 adjustTrust(other.getUuid(), -0.50f);
                 cleanSightings.remove(other.getUuid());
-            } else {
-                cleanSightings.merge(other.getUuid(), 1, Integer::sum);
-                if (getTrust(other.getUuid()) < 0.80f) adjustTrust(other.getUuid(), 0.02f);
+            } else if (!isSuspectedKiller(other.getUuid(), now)) {
+                long lastClean = lastCleanSightingTick.getOrDefault(other.getUuid(), Long.MIN_VALUE / 4);
+                if (now - lastClean >= CLEAN_SIGHTING_INTERVAL_TICKS) {
+                    lastCleanSightingTick.put(other.getUuid(), now);
+                    int cur = cleanSightings.getOrDefault(other.getUuid(), 0);
+                    if (cur < MAX_CLEAN_SIGHTINGS) {
+                        cleanSightings.put(other.getUuid(), cur + 1);
+                    }
+                    if (getTrust(other.getUuid()) < 0.80f) adjustTrust(other.getUuid(), 0.02f);
+                }
             }
         }
 
