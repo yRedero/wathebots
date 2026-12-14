@@ -27,6 +27,7 @@ import redero.wathebots.role.InnocentBehavior;
 import redero.wathebots.role.KillerBehavior;
 import redero.wathebots.role.RoleBehavior;
 import redero.wathebots.role.VigilanteBehavior;
+import redero.wathebots.speech.SpeechScheduler.Priority;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -144,6 +145,9 @@ public class BotController {
         };
         this.steering.setGaitAmplitude(gaitAmp);
         this.steering.setOnHallwayYield(this::onHallwayYield);
+        // Hash-seeded idle offsets so 8 bots never glance/small-talk on the same tick.
+        this.nextIdleLookTick = this.random.nextInt(95);
+        this.nextSocialTalkTick = 40 + this.random.nextInt(200);
         this.scanOffset = Math.abs(bot.getUuid().hashCode()) % SIGHT_SCAN_INTERVAL;
         this.nextLobbyLookTick = 40 + random.nextInt(80);
     }
@@ -1060,7 +1064,7 @@ public class BotController {
         memory.addClue("HEARD_SOUND", reason, detail, now, loudness);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 this, loudness >= 0.9f ? "alert" : "curious", "HEARD_SOUND",
-                reason, detail, null, 24.0f, loudness >= 0.9f);
+                reason, detail, null, 24.0f, Priority.P2_REACTIVE);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal("[sound] " + name + ": " + detail);
             for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {
@@ -1258,9 +1262,21 @@ public class BotController {
                     }
                     String otherName = other.getName().getString();
                     String detail = seated ? "chatting while seated" : "small talk";
-                    memory.addClue("SMALL_TALK", otherName, detail, bot.getServerWorld().getTime(), 0.5f);
+                    long talkNow = bot.getServerWorld().getTime();
+                    memory.addClue("SMALL_TALK", otherName, detail, talkNow, 0.5f);
+                    // B.2 relationship variants: vouched friend / suspected / stranger.
+                    // P4 ambient — the scheduler's first-words gate (E.4) keeps the opening 90 s calm.
+                    String talkKey;
+                    if (memory.isSuspectedKiller(other.getUuid(), talkNow)) {
+                        talkKey = "SMALL_TALK_SUSPECT";
+                    } else if (memory.getTrust(other.getUuid()) >= 0.38f) {
+                        talkKey = "SMALL_TALK_VOUCHED";
+                    } else {
+                        talkKey = "SMALL_TALK_STRANGER";
+                    }
                     redero.wathebots.speech.SpeechCoordinator.requestSpeech(
-                            this, "casual", "SMALL_TALK", otherName, detail, null, 14.0f, false);
+                            this, "casual", "SMALL_TALK", otherName, detail, null, talkKey,
+                            null, 14.0f, Priority.P4_AMBIENT, false);
                     if (BotConfig.get().debugClues) {
                         net.minecraft.text.Text line = net.minecraft.text.Text.literal(
                                 "[talk] " + name + " -> " + otherName + " (" + detail + ")");
@@ -1310,7 +1326,7 @@ public class BotController {
         memory.addClue("DOOR_JAMMED_OPEN", "door", detail, bot.getServerWorld().getTime(), 0.72f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 this, "curious", "DOOR_JAMMED_OPEN", "door",
-                "Why is the exterior door open?", null, 22.0f, false);
+                "Why is the exterior door open?", null, 22.0f, Priority.P2_REACTIVE);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal(
                     "[clue] " + name + ": Why is the exterior door open? (" + route.doorPos().toShortString() + ")");
@@ -1329,7 +1345,7 @@ public class BotController {
         String phrase = phrases[random.nextInt(phrases.length)];
         memory.addClue("HALLWAY_EXCUSE", name, phrase, bot.getServerWorld().getTime(), 0.4f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
-                this, "casual", "HALLWAY_EXCUSE", name, phrase, null, 12.0f, false);
+                this, "casual", "HALLWAY_EXCUSE", name, phrase, null, 12.0f, Priority.P2_REACTIVE);
         if (BotConfig.get().debugClues) {
             net.minecraft.text.Text line = net.minecraft.text.Text.literal("[talk] " + name + ": " + phrase);
             for (ServerPlayerEntity p : bot.getServer().getPlayerManager().getPlayerList()) {

@@ -21,6 +21,7 @@ public class WatheBots implements ModInitializer {
 
         BotConfig.load();
         redero.wathebots.net.SpeechPayloads.init();
+        redero.wathebots.speech.SpeechNlu.initChatHook(); // G.1: typed chat parity
         WatheGameBridge.init();
         BotsCommand.register();
 

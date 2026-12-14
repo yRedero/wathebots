@@ -1,34 +1,81 @@
 package redero.wathebots.speech;
 
 import dev.doctor4t.wathe.cca.PlayerMoodComponent;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
 import redero.wathebots.bot.BotController;
 import redero.wathebots.bot.BotPersonality;
 import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
+import redero.wathebots.speech.SpeechScheduler.Priority;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
 /**
- * Server-side NLU & conversational router for incoming player STT transcripts
- * ({@link redero.wathebots.net.SpeechPayloads.PlayerSpeechPayload}).
- * Updates nearby bots' memory and ALWAYS dispatches an urgent grounded LLM reply
- * (with {@code [ACTION:...]} capability) from the nearest 1–2 bots in earshot.
+ * Server-side NLU & conversational router for incoming player speech:
+ * STT transcripts ({@link redero.wathebots.net.SpeechPayloads.PlayerSpeechPayload}),
+ * typed chat (G.1 parity, {@link #initChatHook()}) and the {@code /wathebots hear}
+ * admin alias — one code path, three entry points.
+ *
+ * <p>Updates nearby bots' memory and dispatches an urgent conversational (Lane C)
+ * reply — with {@code [ACTION:...]} capability — from the nearest 1–2 bots in
+ * earshot. With no LLM client online the reply degrades to a Lane-S greeting or
+ * shrug, so the player is never ignored.
  */
 public final class SpeechNlu {
+    /** Where a transcript came from (G.1). */
+    public enum Source { STT, CHAT }
+
     private static final double NORMAL_HEAR_RANGE = 22.0;
     private static final double WHISPER_HEAR_RANGE = 8.0;
     private static final long SUSPECT_TTL_TICKS = 20L * 45L;
+    private static final long CHAT_SPAM_COOLDOWN_TICKS = 20L * 7L;
+
+    private static final Map<UUID, Long> LAST_CHAT_HEARD = new ConcurrentHashMap<>();
 
     private SpeechNlu() {}
 
+    /**
+     * G.1: server-side typed-chat parity — during a round (or in the lobby, since
+     * WATHE disables chat mid-round) a player's chat message flows through the same
+     * NLU path as an STT transcript. Filters: length ≥ 2, not a command echo,
+     * 7 s per-player spam cooldown, bots excluded.
+     */
+    public static void initChatHook() {
+        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
+            if (!BotConfig.get().speechEnableChatInput) return;
+            if (!(sender instanceof ServerPlayerEntity player)) return;
+            if (!player.isAlive() || player.isSpectator()) return;
+            BotRegistry registry = BotRegistry.get();
+            if (registry != null && registry.isBot(player)) return;
+
+            String text = message.getContent().getString().trim();
+            if (text.length() < 2 || text.startsWith("/")) return;
+
+            long now = player.getServerWorld().getTime();
+            Long prev = LAST_CHAT_HEARD.get(player.getUuid());
+            if (prev != null && now - prev < CHAT_SPAM_COOLDOWN_TICKS) return;
+            LAST_CHAT_HEARD.put(player.getUuid(), now);
+
+            LOGGER.debug("[wathebots] chat parity: {} typed \"{}\"", player.getName().getString(), text);
+            onPlayerSpeech(player, text, false, Source.CHAT);
+        });
+    }
+
     public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper) {
+        onPlayerSpeech(speaker, rawTranscript, isWhisper, Source.STT);
+    }
+
+    public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper, Source source) {
         if (speaker == null || !speaker.isAlive() || speaker.isSpectator()) return;
         if (rawTranscript == null) return;
         String transcript = rawTranscript.replace('\n', ' ').trim();
@@ -76,13 +123,13 @@ public final class SpeechNlu {
                 || lower.startsWith("hello") || lower.startsWith("yo ");
 
         if (BotConfig.get().debugClues) {
-            Text dbg = Text.literal("[stt] " + speaker.getName().getString() + ": \"" + transcript + "\"");
+            Text dbg = Text.literal("[stt:" + source + "] " + speaker.getName().getString() + ": \"" + transcript + "\"");
             for (ServerPlayerEntity op : speaker.getServer().getPlayerManager().getPlayerList()) {
                 if (op.hasPermissionLevel(2)) op.sendMessage(dbg, false);
             }
         }
-        LOGGER.info("[wathebots] heard {}: \"{}\" (listeners={})",
-                speaker.getName().getString(), transcript, listeners.size());
+        LOGGER.info("[wathebots] heard {} ({}): \"{}\" (listeners={})",
+                source, speaker.getName().getString(), transcript, listeners.size());
 
         boolean speakerLowMood = false;
         try {
@@ -125,7 +172,7 @@ public final class SpeechNlu {
                     gaslightKiller, "gaslight", "GASLIGHT_DEFENSE",
                     speaker.getName().getString(),
                     "Deny accusation; act shocked" + (speakerLowMood ? " and point out they look sleep-deprived/hallucinating" : ""),
-                    transcript, speaker.getUuid(), 24.0f, true);
+                    transcript, speaker.getUuid(), 24.0f, Priority.P1_CONVERSATIONAL, false);
         }
 
         int maxResponders = listeners.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
@@ -149,7 +196,8 @@ public final class SpeechNlu {
                     transcript,
                     speaker.getUuid(),
                     24.0f,
-                    true); // ALWAYS urgent so player speech is never ignored!
+                    Priority.P1_CONVERSATIONAL,
+                    isGreeting); // Lane C — delayed, not dropped; offline fallback = greeting reply/shrug
             sent++;
         }
     }

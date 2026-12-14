@@ -79,7 +79,16 @@ public final class BotsCommand {
                         .then(literal("on").executes(ctx -> debugCluesCmd(ctx, true)))
                         .then(literal("off").executes(ctx -> debugCluesCmd(ctx, false))))
                 .then(literal("speech")
-                        .then(literal("status").executes(BotsCommand::speechStatusCmd)))
+                        .then(literal("status").executes(BotsCommand::speechStatusCmd))
+                        .then(literal("transcript")
+                                .executes(ctx -> speechTranscriptCmd(ctx, null))
+                                .then(CommandManager.argument("name", StringArgumentType.word())
+                                        .executes(ctx -> speechTranscriptCmd(
+                                                ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(literal("test")
+                                .then(CommandManager.argument("name", StringArgumentType.word())
+                                        .then(CommandManager.argument("text", StringArgumentType.greedyString())
+                                                .executes(BotsCommand::speechTestCmd)))))
                 .then(literal("say")
                         .then(CommandManager.argument("name", StringArgumentType.word())
                                 .then(CommandManager.argument("prompt", StringArgumentType.greedyString())
@@ -292,6 +301,26 @@ public final class BotsCommand {
         return 1;
     }
 
+    private static int speechTranscriptCmd(CommandContext<ServerCommandSource> context, String filterName) {
+        java.util.List<String[]> rows = redero.wathebots.speech.SpeechCoordinator.transcript();
+        long roundStart = redero.wathebots.speech.SpeechScheduler.roundStartTick();
+        long now = context.getSource().getServer().getOverworld().getTime();
+        StringBuilder sb = new StringBuilder("Transcript (last " + rows.size() + ", now=" + now
+                + (roundStart > 0 ? ", roundStart=" + roundStart : ", roundStart=-") + "):\n");
+        int shown = 0;
+        for (String[] r : rows) {
+            if (filterName != null && !r[1].equalsIgnoreCase(filterName)) continue;
+            long t = Long.parseLong(r[0]);
+            sb.append("  t=").append(t).append(" (+" + (roundStart > 0 ? (t - roundStart) : (t - now)) + ")")
+              .append(" [").append(r[2]).append("/").append(r[3]).append("] ")
+              .append(r[1]).append(": ").append(r[4]).append('\n');
+            shown++;
+        }
+        if (filterName != null) sb.insert(0, "filter=" + filterName + ", ");
+        context.getSource().sendFeedback(() -> Text.literal(sb.toString()), false);
+        return shown;
+    }
+
     private static int sayCmd(CommandContext<ServerCommandSource> context) {
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return noRegistry(context);
@@ -303,13 +332,23 @@ public final class BotsCommand {
         }
         String prompt = StringArgumentType.getString(context, "prompt");
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
-                controller, "casual", "MANUAL_SAY", name, prompt, prompt, 28.0f, true);
+                controller, "casual", "MANUAL_SAY", name, prompt, prompt, 28.0f,
+                redero.wathebots.speech.SpeechScheduler.Priority.P1_CONVERSATIONAL);
         context.getSource().sendFeedback(() -> Text.literal(
                 "Queued LLM speech job for " + controller.name + " (" + redero.wathebots.speech.SpeechCoordinator.status() + ")"), false);
         return 1;
     }
 
     private static int hearCmd(CommandContext<ServerCommandSource> context) {
+        return simulatePlayerSpeech(context, "Simulated STT");
+    }
+
+    /** {@code /wathebots speech test <player> <text>} — same NLU path as typed chat (guide P5a.5). */
+    private static int speechTestCmd(CommandContext<ServerCommandSource> context) {
+        return simulatePlayerSpeech(context, "Speech test");
+    }
+
+    private static int simulatePlayerSpeech(CommandContext<ServerCommandSource> context, String label) {
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return noRegistry(context);
         String name = StringArgumentType.getString(context, "name");
@@ -322,9 +361,10 @@ public final class BotsCommand {
             return 0;
         }
         String text = StringArgumentType.getString(context, "text");
-        redero.wathebots.speech.SpeechNlu.onPlayerSpeech(speaker, text, false);
+        redero.wathebots.speech.SpeechNlu.onPlayerSpeech(
+                speaker, text, false, redero.wathebots.speech.SpeechNlu.Source.CHAT);
         context.getSource().sendFeedback(() -> Text.literal(
-                "Simulated STT from " + speaker.getName().getString() + ": \"" + text + "\""), false);
+                label + " from " + speaker.getName().getString() + ": \"" + text + "\""), false);
         return 1;
     }
 

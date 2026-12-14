@@ -8,7 +8,9 @@ import org.slf4j.Logger;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
@@ -71,6 +73,34 @@ public class BotConfig {
     public int speechMaxConcurrentJobs = 4;
     /** When true, bots only speak when a client LLM worker generates the line (no template fallback). */
     public boolean speechRequireLlm = true;
+
+    // --- P5a chatter scheduler (spec §7.3) ---
+    /** Max bot utterances per budget window, all bots combined (P0 interrupts bypass it). */
+    public int speechMaxUtterancesPerWindow = 3;
+    /** Length of the utterance budget window in ticks (200 = 10 s). */
+    public int speechWindowTicks = 200;
+    /** Round-start settling phase in ticks (1800 = 90 s): ambient budget halved, first-words stagger active. */
+    public int speechRoundStartSilenceTicks = 1800;
+    /** B.4: promote ~25% of Lane-S ambient events to the LLM lane when a worker is online. */
+    public boolean speechLlmForAmbient = false;
+
+    // --- P5 speech & conversation (implementation guide §3.3) ---
+    /** Normal earshot radius in blocks; whisper earshot is this / 2.75. */
+    public double speechHearRange = 22.0;
+    /** Max Levenshtein distance for fuzzy name resolution (P5b). */
+    public int speechNameFuzziness = 1;
+    /** Extra name → alias/mishearing overrides merged on top of the curated table (P5b). */
+    public Map<String, List<String>> speechNameAliases = new HashMap<>();
+    /** Typed chat parity: route ServerMessageEvents.CHAT_MESSAGE through SpeechNlu (P5a). */
+    public boolean speechEnableChatInput = true;
+    /** Unbacked role-vocabulary leak guard on LLM output (P5c). */
+    public boolean speechLeakGuard = true;
+    /** Hardcore leak guard: also block observation words absent from the digest (P5c). */
+    public boolean speechLeakGuardHardcore = false;
+    /** Dialogue sessions close after this much idle time (1200 = 60 s, P5c). */
+    public int speechSessionIdleTicks = 1200;
+    /** Max turns per dialogue session before the bot wraps up (P5c). */
+    public int speechMaxTurns = 8;
 
     public static BotConfig get() {
         if (instance == null) load();

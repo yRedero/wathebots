@@ -10,68 +10,51 @@ import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
 import redero.wathebots.net.SpeechPayloads;
 import redero.wathebots.net.SpeechPayloads.BotUtterancePayload;
-import redero.wathebots.net.SpeechPayloads.LlmJobPayload;
 import redero.wathebots.net.SpeechPayloads.SpeechResultPayload;
+import redero.wathebots.speech.SpeechScheduler.Lane;
+import redero.wathebots.speech.SpeechScheduler.Priority;
+import redero.wathebots.speech.SpeechScheduler.SpeechJob;
 
-import java.util.List;
 import java.util.Locale;
-import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
 /**
- * Server-side coordinator for distributed client-side LLM phrase generation
- * AND validated {@code [ACTION:...]} gameplay execution.
+ * Server-side facade for bot speech (P5a): builds {@link SpeechJob}s from event
+ * call sites and hands them to the {@link SpeechScheduler}, plus the LLM-result
+ * pipeline (sanitize, {@code [ACTION:...]} execution, utterance broadcast).
+ *
+ * <p>Lane split (spec B.1): player-prompted jobs and (optionally promoted)
+ * ambient events go <b>conversational</b> (client LLM); everything else is
+ * <b>simulated</b> straight from the {@link PhraseBank} — the train always talks,
+ * even with zero LLM clients online.
  */
 public final class SpeechCoordinator {
-    private static final long BOT_SPEECH_COOLDOWN_TICKS = 20L * 7L;
+    /** Clue types that always mean "a player is waiting" → conversational lane. */
+    private static final Set<String> CONVERSATIONAL_CLUE_TYPES = Set.of(
+            "PLAYER_CONVERSATION", "GASLIGHT_DEFENSE", "MANUAL_SAY");
+
     private static final Pattern ACTION_TAG = Pattern.compile("\\[ACTION:([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern LEAKED_HEADER = Pattern.compile("^(?:Tone|Event|Context|Recent clues)\\s*:.*$", Pattern.CASE_INSENSITIVE);
 
-    private record PendingJob(
-            String requestId,
-            UUID speakerId,
-            String speakerName,
-            UUID promptedById,
-            String tone,
-            double x,
-            double y,
-            double z,
-            float maxRange,
-            long createdTick
-    ) {}
-
-    private static final Map<String, PendingJob> PENDING = new ConcurrentHashMap<>();
-    private static final Map<UUID, Long> LAST_SPOKE_TICK = new ConcurrentHashMap<>();
-    private static final AtomicInteger ROUND_ROBIN = new AtomicInteger();
-    private static final AtomicLong TOTAL_DISPATCHED = new AtomicLong();
-    private static final AtomicLong TOTAL_COMPLETED = new AtomicLong();
-    private static final AtomicLong TOTAL_TIMED_OUT = new AtomicLong();
-    private static final AtomicLong TOTAL_DROPPED_NO_LLM = new AtomicLong();
+    /** Ring buffer of recent utterances for {@code /wathebots speech transcript}: {tick, speaker, lane, tone, text}. */
+    private static final java.util.Deque<String[]> TRANSCRIPT = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private static final int TRANSCRIPT_MAX = 64;
 
     private SpeechCoordinator() {}
 
     public static void clear() {
-        PENDING.clear();
-        LAST_SPOKE_TICK.clear();
+        SpeechScheduler.clear();
     }
 
     /** Periodic sweep called from {@link redero.wathebots.bot.BotRegistry#tick()}. */
     public static void tick(long nowTick) {
-        int timeout = Math.max(20, BotConfig.get().speechLlmTimeoutTicks);
-        PENDING.entrySet().removeIf(e -> {
-            if (nowTick - e.getValue().createdTick() > timeout) {
-                TOTAL_TIMED_OUT.incrementAndGet();
-                return true;
-            }
-            return false;
-        });
+        SpeechScheduler.tick(nowTick);
     }
 
     public static void requestSpeech(
@@ -82,11 +65,14 @@ public final class SpeechCoordinator {
             String detail,
             String heardPrompt,
             float maxRange,
-            boolean urgent) {
-        requestSpeech(speaker, tone, clueType, subject, detail, heardPrompt, null, maxRange, urgent);
+            Priority priority) {
+        requestSpeech(speaker, tone, clueType, subject, detail, heardPrompt, null, maxRange, priority, false);
     }
 
-    /** Request a natural, LLM-generated utterance (and optional {@code [ACTION:...]}) for a bot. */
+    /**
+     * Request an utterance for a bot. Player-prompted jobs ({@code promptedById != null})
+     * take the conversational lane; {@code greeting} picks the offline fallback line.
+     */
     public static void requestSpeech(
             BotController speaker,
             String tone,
@@ -96,137 +82,133 @@ public final class SpeechCoordinator {
             String heardPrompt,
             UUID promptedById,
             float maxRange,
-            boolean urgent) {
+            Priority priority,
+            boolean greeting) {
+        requestSpeech(speaker, tone, clueType, subject, detail, heardPrompt,
+                null, promptedById, maxRange, priority, greeting);
+    }
+
+    /** Full form with an explicit {@link PhraseBank} key override (e.g. SMALL_TALK variants). */
+    public static void requestSpeech(
+            BotController speaker,
+            String tone,
+            String clueType,
+            String subject,
+            String detail,
+            String heardPrompt,
+            String phraseKey,
+            UUID promptedById,
+            float maxRange,
+            Priority priority,
+            boolean greeting) {
         MinecraftServer server = speaker.bot.getServer();
         if (server == null) return;
         long now = speaker.bot.getServerWorld().getTime();
 
-        if (!urgent) {
-            Long prev = LAST_SPOKE_TICK.get(speaker.bot.getUuid());
-            if (prev != null && now - prev < BOT_SPEECH_COOLDOWN_TICKS) return;
-        }
-        BotConfig cfg = BotConfig.get();
-        // Reserve extra capacity for urgent jobs (player replies, screams, bodies) so idle chatter never blocks them
-        int limit = Math.max(1, cfg.speechMaxConcurrentJobs) + (urgent ? 4 : 0);
-        if (PENDING.size() >= limit) return;
-
-        List<UUID> workers = SpeechPayloads.llmClients();
-        if (workers.isEmpty()) {
-            TOTAL_DROPPED_NO_LLM.incrementAndGet();
-            return;
+        boolean conversational = promptedById != null
+                || CONVERSATIONAL_CLUE_TYPES.contains(clueType == null ? "" : clueType);
+        if (!conversational && priority.ordinal() >= Priority.P2_REACTIVE.ordinal()
+                && BotConfig.get().speechLlmForAmbient
+                && !SpeechPayloads.llmClients().isEmpty()
+                && ThreadLocalRandom.current().nextDouble() < 0.25) {
+            // B.4 promotion: a fraction of Lane-S events rides the LLM for richness when one is online.
+            conversational = true;
         }
 
-        ServerPlayerEntity chosen = null;
-        int startIdx = Math.floorMod(ROUND_ROBIN.getAndIncrement(), workers.size());
-        for (int i = 0; i < workers.size(); i++) {
-            UUID wid = workers.get((startIdx + i) % workers.size());
-            ServerPlayerEntity candidate = server.getPlayerManager().getPlayer(wid);
-            if (candidate != null && candidate.networkHandler != null) {
-                chosen = candidate;
-                break;
-            }
-        }
-        if (chosen == null) {
-            TOTAL_DROPPED_NO_LLM.incrementAndGet();
-            return;
-        }
-
-        String requestId = UUID.randomUUID().toString();
-        String personaTag = speaker.personality.summary();
-        String recentClues = summarizeClues(speaker.memory);
-        String fullDetail = "Area=" + speaker.currentAreaName()
-                + (detail == null || detail.isBlank() ? "" : " | " + detail);
-        if (fullDetail.length() > 128) fullDetail = fullDetail.substring(0, 128);
-
-        LlmJobPayload job = new LlmJobPayload(
-                requestId,
-                speaker.bot.getUuidAsString(),
-                speaker.name,
-                personaTag.length() > 96 ? personaTag.substring(0, 96) : personaTag,
-                tone == null ? "casual" : tone,
-                clueType == null ? "CHAT" : clueType,
-                subject == null ? "" : subject,
-                fullDetail,
-                recentClues,
-                heardPrompt == null ? "" : (heardPrompt.length() > 256 ? heardPrompt.substring(0, 256) : heardPrompt),
-                cfg.speechLanguage == null ? "en" : cfg.speechLanguage);
-
-        if (SpeechPayloads.sendLlmJob(chosen, job)) {
-            PENDING.put(requestId, new PendingJob(
-                    requestId,
-                    speaker.bot.getUuid(),
-                    speaker.name,
-                    promptedById,
-                    job.tone(),
-                    speaker.bot.getX(),
-                    speaker.bot.getY(),
-                    speaker.bot.getZ(),
-                    maxRange,
-                    now));
-            if (!urgent) {
-                LAST_SPOKE_TICK.put(speaker.bot.getUuid(), now);
-            }
-            TOTAL_DISPATCHED.incrementAndGet();
-        }
+        SpeechScheduler.submit(SpeechScheduler.newJob(
+                priority,
+                conversational ? Lane.CONVERSATIONAL : Lane.SIMULATED,
+                now,
+                speaker,
+                tone, clueType, subject, detail, heardPrompt,
+                phraseKey, promptedById, maxRange, greeting));
     }
 
     /** Called when an assigned client returns a generated line via {@link SpeechResultPayload}. */
     public static void onLlmResult(MinecraftServer server, ServerPlayerEntity fromClient, SpeechResultPayload result) {
-        PendingJob job = PENDING.remove(result.requestId());
-        if (job == null || result.text() == null) return;
+        SpeechScheduler.onLlmResult(server, fromClient, result);
+    }
 
+    // ------------------------------------------------------------------ LLM result pipeline (called by the scheduler)
+
+    /**
+     * Sanitize a raw LLM line, execute any {@code [ACTION:...]} directive and broadcast
+     * the final utterance. Returns the clean text, or {@code null} when nothing survived.
+     */
+    static String processLlmResult(MinecraftServer server, ServerPlayerEntity fromClient, SpeechJob job, String raw) {
         // Extract optional [ACTION:...] directive before stripping it out of the spoken text
-        String raw = result.text();
         String actionSpec = null;
-        Matcher m = ACTION_TAG.matcher(raw);
+        String body = raw;
+        Matcher m = ACTION_TAG.matcher(body);
         if (m.find()) {
             actionSpec = m.group(1).trim();
-            raw = m.replaceAll("").trim();
+            body = m.replaceAll("").trim();
         }
 
-        String clean = sanitize(raw, job.speakerName());
+        String clean = sanitize(body, job.speaker().name);
         if (actionSpec != null && !actionSpec.isEmpty()) {
             final String finalAction = actionSpec;
             server.execute(() -> executeBotAction(server, job, finalAction));
         }
-        if (clean.isEmpty()) return;
+        if (clean.isEmpty()) return null;
 
-        TOTAL_COMPLETED.incrementAndGet();
-        // Use latest live position of the bot if still alive
-        double x = job.x(), y = job.y(), z = job.z();
-        ServerPlayerEntity liveSpeaker = server.getPlayerManager().getPlayer(job.speakerId());
-        if (liveSpeaker != null) {
-            x = liveSpeaker.getX();
-            y = liveSpeaker.getY();
-            z = liveSpeaker.getZ();
+        emitUtterance(job.speaker(), job.tone(), job.maxRange(), job.priority().ordinal(), clean, 'C');
+        LOGGER.debug("[wathebots] utterance from {} (via {}): {}",
+                job.speaker().name, fromClient.getName().getString(), clean);
+        return clean;
+    }
+
+    /**
+     * Broadcast one finalized utterance (Lane S phrase, Lane C shrug or LLM line)
+     * to all clients within earshot. {@code priorityOrdinal} is the scheduler priority
+     * (0 = P0 interrupt → client plays it immediately and ducks other voices);
+     * {@code lane} is 'S' or 'C' for telemetry.
+     */
+    static void emitUtterance(BotController speaker, String tone, float maxRange, int priorityOrdinal, String text, char lane) {
+        MinecraftServer server = speaker.bot.getServer();
+        if (server == null) return;
+
+        double x = speaker.bot.getX(), y = speaker.bot.getY(), z = speaker.bot.getZ();
+        ServerPlayerEntity live = server.getPlayerManager().getPlayer(speaker.bot.getUuid());
+        if (live != null) {
+            x = live.getX();
+            y = live.getY();
+            z = live.getZ();
         }
 
         BotUtterancePayload out = new BotUtterancePayload(
-                job.speakerId().toString(),
-                job.speakerName(),
-                job.speakerId().hashCode(),
-                job.tone(),
-                clean,
+                speaker.bot.getUuidAsString(),
+                speaker.name,
+                speaker.bot.getUuid().hashCode(),
+                tone == null ? "casual" : tone,
+                priorityOrdinal,
+                text,
                 x, y, z,
-                job.maxRange());
+                maxRange);
+        SpeechPayloads.broadcastUtterance(server, out, maxRange * maxRange);
 
-        double rangeSq = job.maxRange() * job.maxRange();
-        SpeechPayloads.broadcastUtterance(server, out, rangeSq);
+        long tick = speaker.bot.getServerWorld() != null ? speaker.bot.getServerWorld().getTime() : 0L;
+        TRANSCRIPT.addLast(new String[]{String.valueOf(tick), speaker.name, String.valueOf(lane),
+                tone == null ? "casual" : tone, text});
+        while (TRANSCRIPT.size() > TRANSCRIPT_MAX) TRANSCRIPT.pollFirst();
 
         if (BotConfig.get().debugClues) {
-            Text dbg = Text.literal("[llm] " + job.speakerName() + " (" + job.tone() + "): " + clean);
+            Text dbg = Text.literal("[speech] " + speaker.name + " lane=" + lane
+                    + " tone=" + (tone == null ? "casual" : tone) + ": " + text);
             for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
                 if (p.hasPermissionLevel(2)) p.sendMessage(dbg, false);
             }
         }
-        LOGGER.debug("[wathebots] utterance from {} (via {}): {}",
-                job.speakerName(), fromClient.getName().getString(), clean);
+        LOGGER.debug("[wathebots] speech lane={} {} ({}): {}", lane, speaker.name,
+                tone == null ? "casual" : tone, text);
     }
 
-    private static void executeBotAction(MinecraftServer server, PendingJob job, String actionSpec) {
+    // ------------------------------------------------------------------ [ACTION:...] execution
+
+    private static void executeBotAction(MinecraftServer server, SpeechJob job, String actionSpec) {
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return;
-        BotController bot = registry.byUuid(job.speakerId());
+        BotController bot = registry.byUuid(job.speaker().bot.getUuid());
         if (bot == null || !bot.isAlive()) return;
 
         String upper = actionSpec.toUpperCase(Locale.ROOT);
@@ -327,7 +309,8 @@ public final class SpeechCoordinator {
         return s;
     }
 
-    private static String summarizeClues(BotMemory memory) {
+    /** Last-4-clues digest for the LLM job payload (replaced by MemoryDigest in P5c). */
+    static String summarizeClues(BotMemory memory) {
         var clues = memory.recentClues();
         if (clues.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
@@ -341,14 +324,13 @@ public final class SpeechCoordinator {
     }
 
     public static String status() {
-        return String.format(Locale.ROOT,
-                "llmWorkers=%d pending=%d dispatched=%d completed=%d timedOut=%d droppedNoLlm=%d lang=%s",
+        return String.format(Locale.ROOT, "llmWorkers=%d %s",
                 SpeechPayloads.llmClients().size(),
-                PENDING.size(),
-                TOTAL_DISPATCHED.get(),
-                TOTAL_COMPLETED.get(),
-                TOTAL_TIMED_OUT.get(),
-                TOTAL_DROPPED_NO_LLM.get(),
-                BotConfig.get().speechLanguage);
+                SpeechScheduler.status());
+    }
+
+    /** Snapshot of the recent-utterance ring buffer (tick, speaker, lane, tone, text). */
+    public static java.util.List<String[]> transcript() {
+        return java.util.List.copyOf(TRANSCRIPT);
     }
 }

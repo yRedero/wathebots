@@ -39,6 +39,8 @@ public class ClientVoiceConfig {
             "bm_george", "bm_fable", "bm_lewis"
     );
     public float ttsVolume = 0.9f;
+    /** E.5 audio budget: max bot voices playing simultaneously within 16 blocks of the listener. */
+    public int ttsMaxConcurrentVoices = 2;
 
     // --- Local STT (enabled by default; gracefully ignored if port 8178 is offline) ---
     public boolean enableStt = true;

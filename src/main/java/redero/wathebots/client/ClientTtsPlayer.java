@@ -72,7 +72,7 @@ public final class ClientTtsPlayer {
                         client.execute(() -> SpatialAudioEngine.playPcm16Mono(
                                 id, pcm, sampleRate,
                                 utterance.x(), utterance.y(), utterance.z(),
-                                utterance.maxRange(), cfg.ttsVolume));
+                                utterance.maxRange(), cfg.ttsVolume, utterance.priority()));
                     }
                 }
             } catch (Exception e) {

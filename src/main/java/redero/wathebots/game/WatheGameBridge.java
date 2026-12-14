@@ -51,6 +51,8 @@ public final class WatheGameBridge {
     private static void onFinishInitialize(World world, GameWorldComponent game) {
         // the train template was just re-cloned into the play area → fresh grid snapshot
         NavGridManager.onRoundStart();
+        // P5a E.4: fresh staggered round — per-bot first-words delays, cleared budgets
+        redero.wathebots.speech.SpeechScheduler.onRoundStart(world.getServer());
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return;
         for (BotController controller : registry.all()) {

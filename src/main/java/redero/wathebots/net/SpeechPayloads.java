@@ -28,49 +28,6 @@ public final class SpeechPayloads {
 
     private SpeechPayloads() {}
 
-    /** S2C: compact structured talking point sent from a bot's clue buffer. */
-    public record SpeechIntentPayload(
-            String requestId,
-            String speakerUuid,
-            String speakerName,
-            String tone,
-            String clueType,
-            String subject,
-            String detail,
-            float confidence
-    ) implements CustomPayload {
-        public static final Id<SpeechIntentPayload> ID =
-                new Id<>(Identifier.of(WatheBots.MOD_ID, "speech_intent"));
-
-        public static final PacketCodec<RegistryByteBuf, SpeechIntentPayload> CODEC =
-                PacketCodec.of(
-                        (value, buf) -> {
-                            buf.writeString(value.requestId, 64);
-                            buf.writeString(value.speakerUuid, 40);
-                            buf.writeString(value.speakerName, 32);
-                            buf.writeString(value.tone, 24);
-                            buf.writeString(value.clueType, 32);
-                            buf.writeString(value.subject, 64);
-                            buf.writeString(value.detail, 128);
-                            buf.writeFloat(value.confidence);
-                        },
-                        buf -> new SpeechIntentPayload(
-                                buf.readString(64),
-                                buf.readString(40),
-                                buf.readString(32),
-                                buf.readString(24),
-                                buf.readString(32),
-                                buf.readString(64),
-                                buf.readString(128),
-                                buf.readFloat()
-                        ));
-
-        @Override
-        public Id<? extends CustomPayload> getId() {
-            return ID;
-        }
-    }
-
     /** C2S: client advertises whether it offers local LLM phrasing and/or local TTS. */
     public record SpeechCapabilityPayload(boolean hasLlm, boolean hasTts) implements CustomPayload {
         public static final Id<SpeechCapabilityPayload> ID =
@@ -163,6 +120,7 @@ public final class SpeechPayloads {
             String speakerName,
             int voiceSeed,
             String tone,
+            int priority,
             String text,
             double x,
             double y,
@@ -179,6 +137,7 @@ public final class SpeechPayloads {
                             buf.writeString(v.speakerName, 32);
                             buf.writeInt(v.voiceSeed);
                             buf.writeString(v.tone, 24);
+                            buf.writeInt(v.priority);
                             buf.writeString(v.text, 200);
                             buf.writeDouble(v.x);
                             buf.writeDouble(v.y);
@@ -190,6 +149,7 @@ public final class SpeechPayloads {
                                 buf.readString(32),
                                 buf.readInt(),
                                 buf.readString(24),
+                                buf.readInt(),
                                 buf.readString(200),
                                 buf.readDouble(),
                                 buf.readDouble(),
@@ -221,7 +181,6 @@ public final class SpeechPayloads {
     }
 
     public static void init() {
-        PayloadTypeRegistry.playS2C().register(SpeechIntentPayload.ID, SpeechIntentPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
@@ -274,15 +233,5 @@ public final class SpeechPayloads {
     public static void clearPlayer(UUID playerId) {
         LLM_CLIENTS.remove(playerId);
         TTS_CLIENTS.remove(playerId);
-    }
-
-    /** Send a {@link SpeechIntentPayload} to connected real clients that can receive it. */
-    public static void broadcastIntent(MinecraftServer server, SpeechIntentPayload payload) {
-        if (server == null) return;
-        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
-            if (p.networkHandler != null && ServerPlayNetworking.canSend(p, SpeechIntentPayload.ID)) {
-                ServerPlayNetworking.send(p, payload);
-            }
-        }
     }
 }

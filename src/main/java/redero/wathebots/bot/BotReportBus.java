@@ -43,7 +43,8 @@ public final class BotReportBus {
 
         victim.memory.addClue("SCREAM", attackerName, screamText, now, 0.90f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
-                victim, "scream", "SCREAM", attackerName, screamText, null, 36.0f, true);
+                victim, "scream", "SCREAM", attackerName, screamText, null, 36.0f,
+                redero.wathebots.speech.SpeechScheduler.Priority.P0_INTERRUPT);
         BotRegistry.broadcastNoise(victim.bot.getServerWorld(), victim.bot.getPos(), 34.0,
                 victim.bot.getUuid(), "scream", 1.0f);
         if (BotConfig.get().debugClues) {
@@ -68,7 +69,12 @@ public final class BotReportBus {
         finder.memory.addClue("BODY_FOUND", skeleton ? "skeleton" : "body", msg, now, skeleton ? 0.55f : 0.90f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 finder, skeleton ? "curious" : "alert", "BODY_FOUND",
-                skeleton ? "skeleton" : "body", msg, null, 28.0f, !skeleton);
+                skeleton ? "skeleton" : "body", msg, null,
+                skeleton ? "BODY_SKELETON" : "BODY_FOUND_FRESH",
+                null, 28.0f,
+                skeleton ? redero.wathebots.speech.SpeechScheduler.Priority.P2_REACTIVE
+                        : redero.wathebots.speech.SpeechScheduler.Priority.P0_INTERRUPT,
+                false);
         if (!skeleton) {
             BotRegistry.broadcastNoise(finder.bot.getServerWorld(), pos, 26.0,
                     finder.bot.getUuid(), "body_found", 0.85f);
@@ -128,7 +134,8 @@ public final class BotReportBus {
         reporter.memory.addClue(clueType, suspectName, chatMessage, now, baseConfidence);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 reporter, fabricated ? "gaslight" : "accusation", clueType,
-                suspectName, chatMessage, null, 28.0f, true);
+                suspectName, chatMessage, null, 28.0f,
+                redero.wathebots.speech.SpeechScheduler.Priority.P0_INTERRUPT);
 
         if (BotConfig.get().debugClues) {
             Text dbg = Text.literal("[clue] " + reporter.name + " -> " + suspectName
