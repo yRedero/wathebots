@@ -313,6 +313,11 @@ public class BotController {
         }
 
         // Inside readyArea: stay put and smoothly glance around occasionally
+        // Staggered perception scan already in the lobby (P5b A.8): sightings recorded
+        // pre-round make mention-triggered testimony work from the moment bots board.
+        if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
+            memory.scan(bot, bot.getServerWorld().getTime());
+        }
         if (age >= nextLobbyLookTick) {
             float yaw = bot.getYaw() + (random.nextFloat() - 0.5f) * 75.0f;
             float pitch = (random.nextFloat() - 0.5f) * 16.0f;

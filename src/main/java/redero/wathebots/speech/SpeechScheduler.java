@@ -127,10 +127,14 @@ public final class SpeechScheduler {
         SPOKEN_THIS_ROUND.clear();
         LAST_SPOKE.clear();
         OPENING_QUEUED.clear();
+        SpeechNlu.clear(); // P5b: per-round addressing/testimony telemetry & cooldowns
         lastOpeningTick = Long.MIN_VALUE / 4;
         lastP0Tick = Long.MIN_VALUE / 4;
         roundStartTick = now;
         lastEndgameRollTick = now;
+
+        // P5b F.4: refresh every client's roster cache (Whisper initial_prompt biasing).
+        SpeechPayloads.broadcastRoster(server);
 
         // Per-bot first-words delay (E.4): early birds (social) 20–60 s, late bloomers 90–160 s,
         // position inside the band seeded from the bot's uuid hash so timers never align.
@@ -199,6 +203,18 @@ public final class SpeechScheduler {
             Priority priority, Lane lane, long createdTick, BotController speaker,
             String tone, String clueType, String subject, String detail, String heardPrompt,
             String phraseKey, UUID promptedById, float maxRange, boolean greeting) {
+        return newJob(priority, lane, createdTick, speaker, tone, clueType, subject, detail,
+                heardPrompt, phraseKey, promptedById, maxRange, greeting, null);
+    }
+
+    /**
+     * Full factory with an optional {@code areaHint}: testimony lines name the area where the
+     * subject was <em>sighted</em>, not where the witness currently stands.
+     */
+    public static SpeechJob newJob(
+            Priority priority, Lane lane, long createdTick, BotController speaker,
+            String tone, String clueType, String subject, String detail, String heardPrompt,
+            String phraseKey, UUID promptedById, float maxRange, boolean greeting, String areaHint) {
         boolean opening = !SPOKEN_THIS_ROUND.containsKey(speaker.bot.getUuid());
         // Dequeue-time spatial validity (P5a.2): proximity keys remember where the moment happened.
         Vec3d origin = null;
@@ -207,6 +223,7 @@ public final class SpeechScheduler {
             origin = speaker.bot.getPos();
             area = speaker.currentAreaName();
         }
+        if (areaHint != null && !areaHint.isBlank()) area = areaHint;
         return new SpeechJob(SEQ.incrementAndGet(), priority, lane, createdTick, speaker,
                 tone, clueType, subject, detail, heardPrompt, phraseKey, promptedById,
                 maxRange, greeting, opening, origin, area);
@@ -267,13 +284,14 @@ public final class SpeechScheduler {
         if (job.lane() == Lane.SIMULATED) {
             String key = job.phraseKey() != null ? job.phraseKey() : defaultBankKey(job);
             String line = PhraseBank.pick(job.speaker(), key, job.tone(), job.subject(),
-                    job.speaker().currentAreaName());
+                    job.originArea() != null && !job.originArea().isBlank()
+                            ? job.originArea() : job.speaker().currentAreaName());
             if (line == null || line.isBlank()) {
                 line = PhraseBank.pick(job.speaker(), "CONVERSATION_SHRUG", null);
             }
             if (line != null && !line.isBlank()) {
                 SpeechCoordinator.emitUtterance(job.speaker(), job.tone(), job.maxRange(),
-                        job.priority().ordinal(), line, 'S');
+                        job.priority().ordinal(), line, 'S', key);
                 LANE_S_PLAYED.incrementAndGet();
             }
             recordSpoke(job, now);
@@ -485,7 +503,7 @@ public final class SpeechScheduler {
         String line = PhraseBank.shrug(job.speaker(), job.greeting());
         if (line != null && !line.isBlank()) {
             SpeechCoordinator.emitUtterance(job.speaker(), job.tone(), job.maxRange(),
-                    job.priority().ordinal(), line, 'C');
+                    job.priority().ordinal(), line, 'C', "SHRUG");
         }
         SHRUGS.incrementAndGet();
         recordSpoke(job, now);

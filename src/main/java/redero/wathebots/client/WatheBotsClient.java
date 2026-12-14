@@ -94,6 +94,12 @@ public class WatheBotsClient implements ClientModInitializer {
             });
         });
 
+        // 3. P5b F.4: roster push — feeds Whisper initial_prompt so bot names transcribe correctly
+        ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.SpeechRosterPayload.ID, (roster, ctx) -> {
+            ClientSttCapture.setRoster(roster.namesCsv());
+            LOGGER.debug("[wathebots-client] roster: {}", roster.namesCsv());
+        });
+
         // 3. Per-client-tick: update 3D OpenAL positions, poll STT Push-to-Talk, and re-probe every 10s
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SpatialAudioEngine.tick(client);
@@ -102,6 +108,14 @@ public class WatheBotsClient implements ClientModInitializer {
                 if (down && !wasPttDown) ClientSttCapture.startRecording();
                 else if (!down && wasPttDown) ClientSttCapture.stopAndTranscribe();
                 wasPttDown = down;
+                // P5b: latch the whisper modifier while PTT is held (Shift = quiet voice).
+                if (down && "shift".equalsIgnoreCase(ClientVoiceConfig.get().sttWhisperModifier)) {
+                    long handle = client.getWindow().getHandle();
+                    if (GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_LEFT_SHIFT) == GLFW.GLFW_PRESS
+                            || GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS) {
+                        ClientSttCapture.noteWhisperModifier(true);
+                    }
+                }
             }
             if (client.getNetworkHandler() != null && ++probeTicker >= 200) {
                 probeTicker = 0;

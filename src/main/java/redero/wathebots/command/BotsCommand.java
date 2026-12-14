@@ -88,7 +88,11 @@ public final class BotsCommand {
                         .then(literal("test")
                                 .then(CommandManager.argument("name", StringArgumentType.word())
                                         .then(CommandManager.argument("text", StringArgumentType.greedyString())
-                                                .executes(BotsCommand::speechTestCmd)))))
+                                                .executes(BotsCommand::speechTestCmd))))
+                        .then(literal("resolve")
+                                .then(CommandManager.argument("name", StringArgumentType.word())
+                                        .then(CommandManager.argument("text", StringArgumentType.greedyString())
+                                                .executes(BotsCommand::speechResolveCmd)))))
                 .then(literal("say")
                         .then(CommandManager.argument("name", StringArgumentType.word())
                                 .then(CommandManager.argument("prompt", StringArgumentType.greedyString())
@@ -313,7 +317,7 @@ public final class BotsCommand {
             long t = Long.parseLong(r[0]);
             sb.append("  t=").append(t).append(" (+" + (roundStart > 0 ? (t - roundStart) : (t - now)) + ")")
               .append(" [").append(r[2]).append("/").append(r[3]).append("] ")
-              .append(r[1]).append(": ").append(r[4]).append('\n');
+              .append(r[1]).append(" ").append(r.length > 5 ? r[4] : "-").append(": ").append(r[r.length - 1]).append('\n');
             shown++;
         }
         if (filterName != null) sb.insert(0, "filter=" + filterName + ", ");
@@ -346,6 +350,26 @@ public final class BotsCommand {
     /** {@code /wathebots speech test <player> <text>} — same NLU path as typed chat (guide P5a.5). */
     private static int speechTestCmd(CommandContext<ServerCommandSource> context) {
         return simulatePlayerSpeech(context, "Speech test");
+    }
+
+    /** {@code /wathebots speech resolve <player> <text>} — dry-run NameResolver, no speech (P5b). */
+    private static int speechResolveCmd(CommandContext<ServerCommandSource> context) {
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return noRegistry(context);
+        String name = StringArgumentType.getString(context, "name");
+        BotController controller = registry.byName(name);
+        net.minecraft.server.network.ServerPlayerEntity speaker = controller != null
+                ? controller.bot
+                : context.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (speaker == null) {
+            context.getSource().sendError(Text.literal("No player/bot named '" + name + "'."));
+            return 0;
+        }
+        String text = StringArgumentType.getString(context, "text");
+        String result = redero.wathebots.speech.SpeechNlu.describeResolution(speaker, text);
+        context.getSource().sendFeedback(() -> Text.literal(
+                "resolve[" + speaker.getName().getString() + "] \"" + text + "\" → " + result), false);
+        return 1;
     }
 
     private static int simulatePlayerSpeech(CommandContext<ServerCommandSource> context, String label) {

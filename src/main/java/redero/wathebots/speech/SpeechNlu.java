@@ -4,19 +4,31 @@ import dev.doctor4t.wathe.cca.PlayerMoodComponent;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
 import redero.wathebots.bot.BotController;
+import redero.wathebots.bot.BotMemory;
 import redero.wathebots.bot.BotPersonality;
 import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
+import redero.wathebots.nav.NavGridManager;
+import redero.wathebots.net.SpeechPayloads;
 import redero.wathebots.speech.SpeechScheduler.Priority;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static redero.wathebots.WatheBots.LOGGER;
 
@@ -26,21 +38,44 @@ import static redero.wathebots.WatheBots.LOGGER;
  * typed chat (G.1 parity, {@link #initChatHook()}) and the {@code /wathebots hear}
  * admin alias — one code path, three entry points.
  *
- * <p>Updates nearby bots' memory and dispatches an urgent conversational (Lane C)
- * reply — with {@code [ACTION:...]} capability — from the nearest 1–2 bots in
- * earshot. With no LLM client online the reply degrades to a Lane-S greeting or
- * shrug, so the player is never ignored.
+ * <p>P5b: {@link NameResolver} decides <em>who was addressed</em> (DIRECT/GROUP) versus
+ * <em>who was merely mentioned</em> (A.8 witness summons), bystanders face the speaker and
+ * may murmur, and everything a bot says aloud is re-scanned for names so hearsay and
+ * accusations actually land in listeners' memories (A.6/A.7).
  */
 public final class SpeechNlu {
     /** Where a transcript came from (G.1). */
     public enum Source { STT, CHAT }
 
-    private static final double NORMAL_HEAR_RANGE = 22.0;
-    private static final double WHISPER_HEAR_RANGE = 8.0;
+    private static final double FALLBACK_HEAR_RANGE = 22.0;
+    private static final double WHISPER_DIVISOR = 2.75;
+    /** A.3: a bot hearing its own name out of earshot still reacts, up to 2× range. */
+    private static final double NAME_REACTION_RANGE_MULT = 2.0;
+    private static final long NAME_OVERHEARD_COOLDOWN_TICKS = 20L * 30L;
+    /** A.8: one testimony per mentioned name per 30 s window. */
+    private static final long TESTIMONY_COOLDOWN_TICKS = 20L * 30L;
+    private static final long SIGHTING_MAX_AGE_TICKS = 20L * 180L;
     private static final long SUSPECT_TTL_TICKS = 20L * 45L;
     private static final long CHAT_SPAM_COOLDOWN_TICKS = 20L * 7L;
 
     private static final Map<UUID, Long> LAST_CHAT_HEARD = new ConcurrentHashMap<>();
+    private static final Map<UUID, Long> LAST_NAME_OVERHEARD = new ConcurrentHashMap<>();
+    private static final Map<UUID, Long> LAST_TESTIMONY = new ConcurrentHashMap<>();
+
+    /** Deferred Lane-S orders (bystander murmurs, delayed testimony) drained from {@link #tick}. */
+    private record Delayed(long atTick, Runnable action) {}
+    private static final Deque<Delayed> DELAYED = new ArrayDeque<>();
+
+    private static final AtomicLong ADDR_DIRECT = new AtomicLong();
+    private static final AtomicLong ADDR_GROUP = new AtomicLong();
+    private static final AtomicLong ADDR_AMBIENT = new AtomicLong();
+    private static final AtomicLong NEAR_MISS = new AtomicLong();
+    private static final AtomicLong TESTIMONIES = new AtomicLong();
+    private static final AtomicLong MURMURS = new AtomicLong();
+    /** A.4 telemetry: tokens that were within fuzzy distance 2 of a roster name but did not resolve. */
+    private static final java.util.Set<String> UNRESOLVED_NAMES =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+    private static final int UNRESOLVED_CAP = 12;
 
     private SpeechNlu() {}
 
@@ -86,12 +121,15 @@ public final class SpeechNlu {
             return;
         }
         if (transcript.length() > 256) transcript = transcript.substring(0, 256);
+        final String heardText = transcript;
 
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return;
 
+        BotConfig cfg = BotConfig.get();
         String lower = transcript.toLowerCase(Locale.ROOT);
-        double range = isWhisper ? WHISPER_HEAR_RANGE : NORMAL_HEAR_RANGE;
+        double baseRange = cfg.speechHearRange > 0 ? cfg.speechHearRange : FALLBACK_HEAR_RANGE;
+        double range = isWhisper ? baseRange / WHISPER_DIVISOR : baseRange;
         double rangeSq = range * range;
         long now = speaker.getServerWorld().getTime();
 
@@ -99,21 +137,27 @@ public final class SpeechNlu {
         for (BotController bot : registry.all()) {
             if (!bot.isAlive() || bot.bot.isSpectator()) continue;
             if (bot.bot.getWorld() != speaker.getWorld()) continue;
+            // A bot speaker must not hear itself (it would murmur about its own words
+            // and could even elect itself as group responder).
+            if (bot.bot.getUuid().equals(speaker.getUuid())) continue;
             if (bot.bot.squaredDistanceTo(speaker) <= rangeSq) {
                 listeners.add(bot);
             }
         }
-        if (listeners.isEmpty()) return;
+        // NOTE: no early return on empty listeners — a named bot up to 2× earshot
+        // away still gets the NAME_OVERHEARD reaction (P5b acceptance case C), and
+        // every downstream block tolerates an empty listener list.
 
-        List<ServerPlayerEntity> mentioned = new ArrayList<>();
-        List<String> rosterNames = new ArrayList<>();
-        for (ServerPlayerEntity p : speaker.getServerWorld().getPlayers()) {
-            if (p.isAlive() && !p.isSpectator()) rosterNames.add(p.getName().getString());
-            if (p == speaker) continue;
-            String pName = p.getName().getString().toLowerCase(Locale.ROOT);
-            if (!pName.isEmpty() && lower.contains(pName)) {
-                mentioned.add(p);
-            }
+        // ---- name resolution (P5b A.1/A.2): addressed vs merely mentioned
+        NameResolver.Resolved resolved = NameResolver.resolve(speaker, transcript);
+        if (resolved.hadNearMiss()) {
+            NEAR_MISS.incrementAndGet();
+            for (String token : resolved.nearMissTokens()) recordUnresolved(token);
+        }
+        switch (resolved.mode()) {
+            case DIRECT -> ADDR_DIRECT.incrementAndGet();
+            case GROUP -> ADDR_GROUP.incrementAndGet();
+            case AMBIENT -> ADDR_AMBIENT.incrementAndGet();
         }
 
         boolean isAccusation = lower.contains("knife") || lower.contains("killed") || lower.contains("killer")
@@ -122,26 +166,34 @@ public final class SpeechNlu {
         boolean isGreeting = lower.equals("hi") || lower.startsWith("hi ") || lower.startsWith("hey")
                 || lower.startsWith("hello") || lower.startsWith("yo ");
 
-        if (BotConfig.get().debugClues) {
+        if (cfg.debugClues) {
             Text dbg = Text.literal("[stt:" + source + "] " + speaker.getName().getString() + ": \"" + transcript + "\"");
             for (ServerPlayerEntity op : speaker.getServer().getPlayerManager().getPlayerList()) {
                 if (op.hasPermissionLevel(2)) op.sendMessage(dbg, false);
             }
         }
-        LOGGER.info("[wathebots] heard {} ({}): \"{}\" (listeners={})",
-                source, speaker.getName().getString(), transcript, listeners.size());
+        LOGGER.info("[wathebots] heard {} ({}): \"{}\" (listeners={} address={} mentions={}{})",
+                source, speaker.getName().getString(), transcript, listeners.size(),
+                resolved.mode(), resolved.mentioned().size(),
+                resolved.hadNearMiss() ? " nearMiss=" + resolved.nearMissToken() : "");
 
         boolean speakerLowMood = false;
         try {
             speakerLowMood = PlayerMoodComponent.KEY.get(speaker).isLowerThanMid();
         } catch (Exception ignored) {}
 
+        // ---- memory: everyone in earshot heard the player; ambient speech becomes hearsay (A.6)
         BotController gaslightKiller = null;
         for (BotController listener : listeners) {
             listener.memory.addClue("PLAYER_SAID", speaker.getName().getString(),
                     transcript.length() > 80 ? transcript.substring(0, 80) : transcript, now, 0.75f);
-            if (isAccusation && !mentioned.isEmpty()) {
-                for (ServerPlayerEntity suspect : mentioned) {
+            if (resolved.mode() == NameResolver.Mode.AMBIENT) {
+                float cred = 0.70f * listener.memory.getCredibility(speaker.getUuid());
+                listener.memory.addClue("HEARSAY", speaker.getName().getString(),
+                        transcript.length() > 70 ? transcript.substring(0, 70) : transcript, now, cred);
+            }
+            if (isAccusation && !resolved.mentioned().isEmpty()) {
+                for (ServerPlayerEntity suspect : resolved.mentioned()) {
                     if (suspect.getUuid().equals(listener.bot.getUuid())) {
                         if (listener.role != null && listener.role.canUseKiller()) {
                             gaslightKiller = listener;
@@ -159,46 +211,391 @@ public final class SpeechNlu {
             }
         }
 
-        // Prioritize any bot explicitly addressed by name, or an accused killer defending themselves, else nearest 1–2 bots!
-        listeners.sort(Comparator.comparingDouble((BotController b) -> {
-            boolean named = lower.contains(b.name.toLowerCase(Locale.ROOT));
-            return (named ? -1000.0 : 0.0) + b.bot.squaredDistanceTo(speaker);
-        }));
+        // ---- responder routing (P5b A.2/A.3)
+        Set<UUID> handled = new HashSet<>();
+        BotController namedResponder = null;
+        boolean reactionOnly = false;
 
-        String rosterSnippet = String.join(",", rosterNames.subList(0, Math.min(8, rosterNames.size())));
+        if (resolved.primary() != null) {
+            BotController primaryBot = registry.byUuid(resolved.primary().getUuid());
+            if (primaryBot != null && primaryBot.isAlive()
+                    && primaryBot.bot.getWorld() == speaker.getWorld()
+                    && !primaryBot.bot.getUuid().equals(speaker.getUuid())) {
+                handled.add(primaryBot.bot.getUuid());
+                if (listeners.contains(primaryBot)) {
+                    namedResponder = primaryBot;
+                } else {
+                    double dSq = primaryBot.bot.squaredDistanceTo(speaker);
+                    double twoR = baseRange * NAME_REACTION_RANGE_MULT;
+                    if (dSq <= twoR * twoR && isWhisper == false) {
+                        long last = LAST_NAME_OVERHEARD.getOrDefault(primaryBot.bot.getUuid(), Long.MIN_VALUE / 4);
+                        if (now - last >= NAME_OVERHEARD_COOLDOWN_TICKS) {
+                            LAST_NAME_OVERHEARD.put(primaryBot.bot.getUuid(), now);
+                            int dist = (int) Math.sqrt(dSq);
+                            primaryBot.steering.face(speaker.getEyePos());
+                            SpeechCoordinator.requestSpeech(
+                                    primaryBot, "curious", "NAME_OVERHEARD", primaryBot.name,
+                                    "someone out of earshot said their name (" + dist + " blk away)",
+                                    transcript, null, 18.0f, Priority.P2_REACTIVE, false);
+                            LOGGER.info("[wathebots] name-overheard: {} turned ({} blk, reaction only)",
+                                    primaryBot.name, dist);
+                            reactionOnly = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        BotController groupResponder = null;
+        if (resolved.mode() == NameResolver.Mode.GROUP && namedResponder == null) {
+            groupResponder = electGroupResponder(listeners, speaker);
+            if (groupResponder != null) namedResponder = groupResponder;
+        }
+
+        // ---- A.8: any mentioned player is a witness summons, addressed or not
+        int testimonies = 0;
+        if (!resolved.mentioned().isEmpty()) {
+            for (ServerPlayerEntity subject : resolved.mentioned()) {
+                if (subject == speaker) continue;
+                if (handled.contains(subject.getUuid())) continue; // self-mention → Lane-C alibi path
+                long last = LAST_TESTIMONY.getOrDefault(subject.getUuid(), Long.MIN_VALUE / 4);
+                if (now - last < TESTIMONY_COOLDOWN_TICKS) continue;
+                WitnessPick pick = findWitness(registry, listeners, subject, speaker, now);
+                if (pick == null) continue;
+                LAST_TESTIMONY.put(subject.getUuid(), now);
+                testimonies++;
+                dispatchTestimony(pick, subject, speaker, transcript, now);
+            }
+        }
+
+        // ---- primary / group / ambient responder
+        float maxRange = isWhisper ? 9.0f : 24.0f;
+        String tone = isWhisper ? "whisper" : isAccusation ? "alert" : isGreeting ? "casual" : "curious";
+
         if (gaslightKiller != null) {
             gaslightKiller.steering.face(speaker.getEyePos());
             SpeechCoordinator.requestSpeech(
                     gaslightKiller, "gaslight", "GASLIGHT_DEFENSE",
                     speaker.getName().getString(),
                     "Deny accusation; act shocked" + (speakerLowMood ? " and point out they look sleep-deprived/hallucinating" : ""),
-                    transcript, speaker.getUuid(), 24.0f, Priority.P1_CONVERSATIONAL, false);
+                    transcript, speaker.getUuid(), maxRange, Priority.P1_CONVERSATIONAL, false);
+            handled.add(gaslightKiller.bot.getUuid());
         }
 
-        int maxResponders = listeners.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
-                ? Math.min(2, listeners.size()) : 1;
-        int sent = 0;
-        for (BotController responder : listeners) {
-            if (responder == gaslightKiller) continue;
-            if (sent >= maxResponders) break;
-            responder.steering.face(speaker.getEyePos());
-            if (isGreeting && !responder.memory.isSuspectedKiller(speaker.getUuid(), now)) {
-                responder.steering.triggerHeadNod();
+        boolean skipAmbientReply = !resolved.mentioned().isEmpty() || resolved.mode() == NameResolver.Mode.GROUP;
+        if (namedResponder != null) {
+            speakToSpeaker(namedResponder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+            handled.add(namedResponder.bot.getUuid());
+        } else if (!reactionOnly && !skipAmbientReply) {
+            // AMBIENT with no names: keep the P5a behaviour (nearest 1–2 bots answer) so
+            // "hey" in chat still gets a reaction from whoever is standing closest.
+            List<BotController> sorted = new ArrayList<>(listeners);
+            sorted.sort(Comparator.comparingDouble((BotController b) -> b.bot.squaredDistanceTo(speaker)));
+            int maxResponders = !sorted.isEmpty() && sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
+                    ? Math.min(2, sorted.size()) : 1;
+            int sent = 0;
+            for (BotController responder : sorted) {
+                if (sent >= maxResponders) break;
+                speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+                handled.add(responder.bot.getUuid());
+                sent++;
             }
-            String tone = isAccusation ? "alert" : isGreeting ? "casual" : "curious";
-            float trustInSpeaker = responder.memory.getTrust(speaker.getUuid());
-            String detail = String.format(Locale.ROOT, "Speaker=%s(trust=%.2f) Players=%s",
-                    speaker.getName().getString(), trustInSpeaker, rosterSnippet);
-            SpeechCoordinator.requestSpeech(
-                    responder, tone, "PLAYER_CONVERSATION",
-                    speaker.getName().getString(),
-                    detail,
-                    transcript,
-                    speaker.getUuid(),
-                    24.0f,
-                    Priority.P1_CONVERSATIONAL,
-                    isGreeting); // Lane C — delayed, not dropped; offline fallback = greeting reply/shrug
-            sent++;
         }
+
+        // ---- A.5: bystanders always turn; some murmur shortly after the primary
+        boolean bystanderMode = !isWhisper && (resolved.mode() == NameResolver.Mode.DIRECT
+                || resolved.mode() == NameResolver.Mode.GROUP);
+        for (BotController listener : listeners) {
+            if (handled.contains(listener.bot.getUuid())) continue;
+            listener.steering.face(speaker.getEyePos());
+            if (!bystanderMode) continue;
+            float p = 0.15f + 0.35f * listener.personality.curiosity;
+            if (listener.personality.quirk == BotPersonality.Quirk.NOSY) p += 0.25f;
+            if (ThreadLocalRandom.current().nextFloat() >= Math.min(0.85f, p)) continue;
+            final BotController murmurBot = listener;
+            long delay = 30 + ThreadLocalRandom.current().nextInt(50); // 1.5–4 s after the primary
+            schedule(now + delay, () -> {
+                if (!murmurBot.isAlive()) return;
+                MURMURS.incrementAndGet();
+                SpeechCoordinator.requestSpeech(
+                        murmurBot, "casual", "BYSTANDER_MURMUR", null,
+                        "someone near just spoke to another passenger", heardText,
+                        "BYSTANDER_MURMUR", null, 14.0f, Priority.P4_AMBIENT, false);
+            });
+        }
+
+        if (testimonies > 0) TESTIMONIES.addAndGet(testimonies);
+    }
+
+    // ------------------------------------------------------------------ responder helpers
+
+    private static void speakToSpeaker(BotController responder, ServerPlayerEntity speaker, String transcript,
+                                       String tone, NameResolver.Resolved resolved, float maxRange,
+                                       boolean greeting, long now) {
+        responder.steering.face(speaker.getEyePos());
+        if (greeting && !responder.memory.isSuspectedKiller(speaker.getUuid(), now)) {
+            responder.steering.triggerHeadNod();
+        }
+        String address = resolved.mode().name();
+        if (resolved.primary() != null) {
+            address += "(" + resolved.primary().getName().getString() + ")";
+        }
+        String detail = String.format(Locale.ROOT,
+                "Speaker=%s(trust=%.2f) Address=%s Players=%s",
+                speaker.getName().getString(), responder.memory.getTrust(speaker.getUuid()),
+                address, rosterSnippet(speaker));
+        if ("whisper".equals(tone)) detail += " | whispered: lean in, answering quietly";
+        SpeechCoordinator.requestSpeech(
+                responder, tone, "PLAYER_CONVERSATION",
+                speaker.getName().getString(),
+                detail,
+                transcript,
+                speaker.getUuid(),
+                maxRange,
+                Priority.P1_CONVERSATIONAL,
+                greeting); // Lane C — delayed, not dropped; offline fallback = greeting reply/shrug
+    }
+
+    /** GROUP election (A.2): closest + sociable, least-recently-heard as tie-breaker. */
+    private static BotController electGroupResponder(List<BotController> listeners, ServerPlayerEntity speaker) {
+        List<BotController> ranked = new ArrayList<>(listeners);
+        ranked.sort(Comparator.comparingDouble((BotController b) ->
+                b.bot.squaredDistanceTo(speaker) - b.personality.socialness * 24.0));
+        if (ranked.isEmpty()) return null;
+        List<BotController> top = ranked.size() > 3 ? ranked.subList(0, 3) : ranked;
+        BotController elected = SpeechScheduler.leastRecentSpeaker(top);
+        return elected != null ? elected : ranked.get(0);
+    }
+
+    private static String rosterSnippet(ServerPlayerEntity speaker) {
+        List<String> names = new ArrayList<>();
+        for (ServerPlayerEntity p : speaker.getServerWorld().getPlayers()) {
+            if (p.isAlive() && !p.isSpectator()) names.add(p.getName().getString());
+        }
+        return String.join(",", names.subList(0, Math.min(8, names.size())));
+    }
+
+    // ------------------------------------------------------------------ A.8 testimony
+
+    /** Who answers about {@code subject}: visible-now witness first, else freshest sighting. */
+    private record WitnessPick(BotController witness, boolean visibleNow, Vec3d sightingPos,
+                               long sightingAge, boolean vague) {}
+
+    private static WitnessPick findWitness(BotRegistry registry, List<BotController> listeners,
+                                           ServerPlayerEntity subject, ServerPlayerEntity speaker, long now) {
+        // Live-FOV shortcut (critical immersion check): someone sees them right now.
+        for (BotController listener : listeners) {
+            if (listener.bot.getUuid().equals(subject.getUuid())) continue;
+            if (!seesRightNow(listener, subject, now)) continue;
+            return new WitnessPick(listener, true, subject.getPos(), 0L, false);
+        }
+        // Sighting memory: freshest recent sighting of the mentioned player.
+        BotController freshest = null;
+        BotMemory.Sighting freshestSighting = null;
+        long freshestAge = Long.MAX_VALUE;
+        for (BotController listener : listeners) {
+            if (listener.bot.getUuid().equals(subject.getUuid())) continue;
+            BotMemory.Sighting s = listener.memory.latestSighting(subject.getUuid()).orElse(null);
+            if (s == null) continue;
+            long age = now - s.tick();
+            if (age > SIGHTING_MAX_AGE_TICKS || age >= freshestAge) continue;
+            freshest = listener;
+            freshestSighting = s;
+            freshestAge = age;
+        }
+        if (freshest == null) return null;
+
+        // Exposure cost (foundation for Feature I): a killer who was near a fresh body
+        // recently answers vaguely or stays quiet rather than placing themselves.
+        boolean exposed = freshest.role != null && freshest.role.canUseKiller() && recentBodyClue(freshest, now);
+        if (exposed && ThreadLocalRandom.current().nextFloat() < 0.5f) {
+            return null; // silence
+        }
+        return new WitnessPick(freshest, false, freshestSighting.pos(), freshestAge, exposed);
+    }
+
+    private static boolean seesRightNow(BotController bot, ServerPlayerEntity subject, long now) {
+        if (bot.bot.getWorld() != subject.getWorld()) return false;
+        if (bot.bot.squaredDistanceTo(subject) > 14.0 * 14.0) return false;
+        if (!bot.bot.canSee(subject)) return false;
+        if (!BotMemory.isInFieldOfView(bot.bot, subject.getEyePos())) return false;
+        BotMemory.Sighting s = bot.memory.latestSighting(subject.getUuid()).orElse(null);
+        return s != null && now - s.tick() <= 60;
+    }
+
+    private static boolean recentBodyClue(BotController bot, long now) {
+        for (BotMemory.Clue c : bot.memory.recentClues()) {
+            if (now - c.tick() > 20L * 30L) continue;
+            if (c.type().contains("BODY")) return true;
+        }
+        return false;
+    }
+
+    private static void dispatchTestimony(WitnessPick pick, ServerPlayerEntity subject,
+                                          ServerPlayerEntity speaker, String transcript, long now) {
+        BotController witness = pick.witness();
+        String name = subject.getName().getString();
+        String area = describeArea(pick.sightingPos());
+        String detail = String.format(Locale.ROOT,
+                "mentioned_testimony subject=%s %s area=%s age=%ds exposure=%s",
+                name,
+                pick.visibleNow() ? "visible right now" : "last sighted",
+                area,
+                pick.sightingAge() / 20L,
+                pick.vague() ? "risky" : "safe");
+        boolean llmOnline = !SpeechPayloads.llmClients().isEmpty();
+        witness.steering.face(pick.visibleNow() ? subject.getEyePos() : speaker.getEyePos());
+        String phraseKey = pick.visibleNow() ? "SIGHTING_VISIBLE" : pick.vague() ? "SIGHTING_VAGUE" : "SIGHTING_REPORT";
+        SpeechCoordinator.requestSpeech(
+                witness, "curious", "TESTIMONY", name, detail, transcript, phraseKey,
+                llmOnline ? speaker.getUuid() : null,
+                20.0f, Priority.P2_REACTIVE, false, area);
+        LOGGER.info("[wathebots] testimony: {} answers about {}{} ({})",
+                witness.name, name, pick.visibleNow() ? " — visible now" : " (" + area + ")",
+                pick.vague() ? "vague, exposure risk" : "specific");
+    }
+
+    private static String describeArea(Vec3d pos) {
+        if (pos == null) return "far end";
+        try {
+            var grid = NavGridManager.get();
+            if (grid != null && grid.isComplete()) {
+                String raw = grid.describeArea(BlockPos.ofFloored(pos));
+                return switch (raw) {
+                    case "bar" -> "bar car";
+                    case "dining" -> "dining car";
+                    default -> raw; // corridor / cabins / roof / outside read fine as-is
+                };
+            }
+        } catch (Throwable ignored) {}
+        return "far end";
+    }
+
+    // ------------------------------------------------------------------ A.6/A.7 hearsay on bot lines
+
+    /**
+     * Called for every finalized bot utterance: names spoken aloud become HEARSAY /
+     * MENTIONED clues in nearby listeners' memories, weighted by the speaker's
+     * credibility in that listener's eyes (A.6/A.7).
+     */
+    public static void onBotUtterance(BotController speakerBot, String text, long now) {
+        if (speakerBot == null || text == null || text.isBlank()) return;
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null || speakerBot.bot == null) return;
+        NameResolver.Resolved resolved = NameResolver.resolve(speakerBot.bot, text, true);
+        if (resolved.mentioned().isEmpty()) return;
+
+        BotConfig cfg = BotConfig.get();
+        double range = cfg.speechHearRange > 0 ? cfg.speechHearRange : FALLBACK_HEAR_RANGE;
+        double rangeSq = range * range;
+        for (BotController listener : registry.all()) {
+            if (listener == speakerBot || !listener.isAlive() || listener.bot.isSpectator()) continue;
+            if (listener.bot.getWorld() != speakerBot.bot.getWorld()) continue;
+            if (listener.bot.squaredDistanceTo(speakerBot.bot) > rangeSq) continue;
+            float cred = 0.70f * listener.memory.getCredibility(speakerBot.bot.getUuid());
+            for (ServerPlayerEntity mentioned : resolved.mentioned()) {
+                if (mentioned.getUuid().equals(listener.bot.getUuid())) continue;
+                String snippet = text.length() > 70 ? text.substring(0, 70) : text;
+                listener.memory.addClue("HEARSAY", mentioned.getName().getString(),
+                        speakerBot.name + " said: " + snippet, now, cred);
+                if (registry.isBot(mentioned)) {
+                    listener.memory.addClue("MENTIONED", mentioned.getName().getString(),
+                            "named by " + speakerBot.name, now, cred);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ housekeeping
+
+    private static void schedule(long atTick, Runnable action) {
+        synchronized (DELAYED) {
+            DELAYED.addLast(new Delayed(atTick, action));
+        }
+    }
+
+    /** Drain deferred murmurs/testimonies; called every server tick from {@link SpeechCoordinator#tick(long)}. */
+    public static void tick(long now) {
+        List<Runnable> due = null;
+        synchronized (DELAYED) {
+            var it = DELAYED.iterator();
+            while (it.hasNext()) {
+                Delayed d = it.next();
+                if (d.atTick() > now) continue;
+                it.remove();
+                if (due == null) due = new ArrayList<>();
+                due.add(d.action());
+            }
+        }
+        if (due != null) {
+            for (Runnable r : due) {
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    LOGGER.warn("[wathebots] deferred speech action failed", t);
+                }
+            }
+        }
+    }
+
+    public static void clear() {
+        synchronized (DELAYED) {
+            DELAYED.clear();
+        }
+        LAST_NAME_OVERHEARD.clear();
+        LAST_TESTIMONY.clear();
+        LAST_CHAT_HEARD.clear();
+        ADDR_DIRECT.set(0);
+        ADDR_GROUP.set(0);
+        ADDR_AMBIENT.set(0);
+        NEAR_MISS.set(0);
+        TESTIMONIES.set(0);
+        MURMURS.set(0);
+        UNRESOLVED_NAMES.clear();
+    }
+
+    /** Telemetry for {@code /wathebots speech status} (A.4 unresolved names, A.2 modes). */
+    public static String telemetry() {
+        String names;
+        synchronized (UNRESOLVED_NAMES) {
+            names = UNRESOLVED_NAMES.isEmpty() ? "none" : String.join(",", UNRESOLVED_NAMES);
+        }
+        return String.format(Locale.ROOT,
+                "addr d=%d g=%d a=%d unresolvedNames=%d[%s] testimony=%d murmur=%d",
+                ADDR_DIRECT.get(), ADDR_GROUP.get(), ADDR_AMBIENT.get(),
+                UNRESOLVED_NAMES.size(), names, TESTIMONIES.get(), MURMURS.get());
+    }
+
+    /** Remember a genuinely unresolved near-miss token (A.4), keeping the list bounded and ordered. */
+    private static void recordUnresolved(String token) {
+        if (token == null || token.isBlank()) return;
+        synchronized (UNRESOLVED_NAMES) {
+            if (!UNRESOLVED_NAMES.add(token)) return;
+            while (UNRESOLVED_NAMES.size() > UNRESOLVED_CAP) {
+                var it = UNRESOLVED_NAMES.iterator();
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    /** Diagnostic: how would this line resolve? ({@code /wathebots speech resolve <speaker> <text>}) */
+    public static String describeResolution(ServerPlayerEntity speaker, String text) {
+        NameResolver.Resolved r = NameResolver.resolve(speaker, text);
+        StringBuilder sb = new StringBuilder();
+        sb.append("mode=").append(r.mode());
+        if (r.primary() != null) sb.append(" primary=").append(r.primary().getName().getString());
+        sb.append(" mentions=");
+        if (r.mentioned().isEmpty()) sb.append("none");
+        for (int i = 0; i < r.mentioned().size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(r.mentioned().get(i).getName().getString());
+        }
+        if (r.hadNearMiss()) sb.append(" nearMiss=").append(r.nearMissToken());
+        return sb.toString();
+    }
+
+    public static boolean hasLlmClients() {
+        return !SpeechPayloads.llmClients().isEmpty();
     }
 }

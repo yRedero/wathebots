@@ -55,6 +55,7 @@ public final class SpeechCoordinator {
     /** Periodic sweep called from {@link redero.wathebots.bot.BotRegistry#tick()}. */
     public static void tick(long nowTick) {
         SpeechScheduler.tick(nowTick);
+        SpeechNlu.tick(nowTick); // P5b: deferred bystander murmurs / delayed reactions
     }
 
     public static void requestSpeech(
@@ -101,6 +102,24 @@ public final class SpeechCoordinator {
             float maxRange,
             Priority priority,
             boolean greeting) {
+        requestSpeech(speaker, tone, clueType, subject, detail, heardPrompt, phraseKey,
+                promptedById, maxRange, priority, greeting, null);
+    }
+
+    /** Full form plus an optional area hint (P5b testimony: where the subject was sighted). */
+    public static void requestSpeech(
+            BotController speaker,
+            String tone,
+            String clueType,
+            String subject,
+            String detail,
+            String heardPrompt,
+            String phraseKey,
+            UUID promptedById,
+            float maxRange,
+            Priority priority,
+            boolean greeting,
+            String areaHint) {
         MinecraftServer server = speaker.bot.getServer();
         if (server == null) return;
         long now = speaker.bot.getServerWorld().getTime();
@@ -121,7 +140,7 @@ public final class SpeechCoordinator {
                 now,
                 speaker,
                 tone, clueType, subject, detail, heardPrompt,
-                phraseKey, promptedById, maxRange, greeting));
+                phraseKey, promptedById, maxRange, greeting, areaHint));
     }
 
     /** Called when an assigned client returns a generated line via {@link SpeechResultPayload}. */
@@ -152,7 +171,8 @@ public final class SpeechCoordinator {
         }
         if (clean.isEmpty()) return null;
 
-        emitUtterance(job.speaker(), job.tone(), job.maxRange(), job.priority().ordinal(), clean, 'C');
+        emitUtterance(job.speaker(), job.tone(), job.maxRange(), job.priority().ordinal(), clean, 'C',
+                job.phraseKey() != null ? job.phraseKey() : "LLM");
         LOGGER.debug("[wathebots] utterance from {} (via {}): {}",
                 job.speaker().name, fromClient.getName().getString(), clean);
         return clean;
@@ -164,7 +184,8 @@ public final class SpeechCoordinator {
      * (0 = P0 interrupt → client plays it immediately and ducks other voices);
      * {@code lane} is 'S' or 'C' for telemetry.
      */
-    static void emitUtterance(BotController speaker, String tone, float maxRange, int priorityOrdinal, String text, char lane) {
+    static void emitUtterance(BotController speaker, String tone, float maxRange, int priorityOrdinal,
+                              String text, char lane, String phraseKey) {
         MinecraftServer server = speaker.bot.getServer();
         if (server == null) return;
 
@@ -189,8 +210,17 @@ public final class SpeechCoordinator {
 
         long tick = speaker.bot.getServerWorld() != null ? speaker.bot.getServerWorld().getTime() : 0L;
         TRANSCRIPT.addLast(new String[]{String.valueOf(tick), speaker.name, String.valueOf(lane),
-                tone == null ? "casual" : tone, text});
+                tone == null ? "casual" : tone,
+                phraseKey == null ? "-" : phraseKey, text});
         while (TRANSCRIPT.size() > TRANSCRIPT_MAX) TRANSCRIPT.pollFirst();
+
+        // A.6/A.7: names spoken aloud become HEARSAY/MENTIONED clues for listeners
+        // (and accusations about a bot land in that bot's own memory).
+        try {
+            SpeechNlu.onBotUtterance(speaker, text, tick);
+        } catch (Throwable t) {
+            LOGGER.warn("[wathebots] hearsay scan failed", t);
+        }
 
         if (BotConfig.get().debugClues) {
             Text dbg = Text.literal("[speech] " + speaker.name + " lane=" + lane
@@ -324,9 +354,10 @@ public final class SpeechCoordinator {
     }
 
     public static String status() {
-        return String.format(Locale.ROOT, "llmWorkers=%d %s",
+        return String.format(Locale.ROOT, "llmWorkers=%d %s | %s",
                 SpeechPayloads.llmClients().size(),
-                SpeechScheduler.status());
+                SpeechScheduler.status(),
+                SpeechNlu.telemetry());
     }
 
     /** Snapshot of the recent-utterance ring buffer (tick, speaker, lane, tone, text). */

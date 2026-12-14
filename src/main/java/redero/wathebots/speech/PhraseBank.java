@@ -357,6 +357,34 @@ public final class PhraseBank {
                 new Entry("Mm. And what do you make of that?", 2, null, "casual"),
                 new Entry("Who's the subject? Name names.", 2, null, "casual"));
 
+        // ---------------------------------------------------------------- testimony (P5b A.8)
+
+        put("SIGHTING_VISIBLE",
+                new Entry("{subject}? I can see them from here. Nothing to hide.", 3),
+                new Entry("{subject} — right there. Ask me anything.", 3),
+                new Entry("You mean {subject}? They're standing in plain sight.", 2),
+                new Entry("{subject}, you don't have to wonder. I'm looking at them.", 2),
+                new Entry("Him? She's right here. We're both fine.", 2),
+                new Entry("{subject}. Visible, alive, and within my line of sight.", 2));
+
+        put("SIGHTING_REPORT",
+                new Entry("Last I saw {subject}, they were heading toward the {area}.", 3),
+                new Entry("{subject}? I last had them in view near the {area}.", 3),
+                new Entry("I saw {subject} not long ago — {area}, if I recall.", 2),
+                new Entry("Him? {subject} was around the {area}, that's all I know.", 2),
+                new Entry("Can't place them now, but {subject} was near the {area} recently.", 2),
+                new Entry("Ask {subject} — or check the {area}. That's where I left them.", 2),
+                new Entry("The last honest look at {subject} was by the {area}.", 2),
+                new Entry("{subject}, {area}. I'd stake my word on that.", 2));
+
+        put("SIGHTING_VAGUE",
+                new Entry("{subject}? Around somewhere near the back, I think...", 3),
+                new Entry("Somewhere around... I wouldn't swear to the car. {subject}, anyway.", 2),
+                new Entry("I saw {subject} — or someone like them. Back half, maybe.", 2),
+                new Entry("Honestly? Vague. {subject} was... back that way. I think.", 2),
+                new Entry("I keep my eyes to myself, so — somewhere. {subject}, surely.", 2),
+                new Entry("Could've been the {area}. Could've been nowhere. {subject}, though.", 2));
+
         // ---------------------------------------------------------------- round start & endgame
 
         put("ROUND_START",

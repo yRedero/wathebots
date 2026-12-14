@@ -44,13 +44,32 @@ public final class ClientSttCapture {
         return t;
     });
     private static final AtomicBoolean RECORDING = new AtomicBoolean(false);
+    /** P5b F.4: roster CSV pushed by the server (SpeechRosterPayload) for prompt biasing. */
+    private static volatile String rosterNames = "";
+    /** Shift was held at some point during the current capture → whisper candidate. */
+    private static final AtomicBoolean WHISPER_HINT = new AtomicBoolean(false);
+    /** Fixed WATHE vocabulary appended to every prompt (names come from the roster push). */
+    private static final String WATHE_TERMS =
+            "crowbar, vigilante, knife, poison, scorpion, body bag, dining car, bar car, "
+                    + "cabins, gangway, roof, lounge, killer, innocent, revolver";
 
     private ClientSttCapture() {}
+
+    /** Called from the SpeechRosterPayload receiver on join / round start. */
+    public static void setRoster(String namesCsv) {
+        rosterNames = namesCsv == null ? "" : namesCsv;
+    }
+
+    /** Called every client tick while PTT is held; latches the whisper modifier. */
+    public static void noteWhisperModifier(boolean shiftDown) {
+        if (shiftDown) WHISPER_HINT.set(true);
+    }
 
     /** Start capturing microphone PCM until {@link #stopAndTranscribe()} is called. */
     public static void startRecording() {
         if (!ClientVoiceConfig.get().enableStt) return;
         if (!RECORDING.compareAndSet(false, true)) return;
+        WHISPER_HINT.set(false);
 
         EXEC.submit(() -> {
             AudioFormat fmt = new AudioFormat(SAMPLE_RATE, 16, 1, true, false);
@@ -77,7 +96,7 @@ public final class ClientSttCapture {
             }
             byte[] audio = pcm.toByteArray();
             if (audio.length < MIN_BYTES) return;
-            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE));
+            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio);
         });
     }
 
@@ -85,10 +104,44 @@ public final class ClientSttCapture {
         RECORDING.set(false);
     }
 
-    private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes) {
+    /** Mean squared amplitude of 16-bit LE PCM, normalized to [0, 1] (whisper heuristic). */
+    private static float meanRms(byte[] pcm16le) {
+        if (pcm16le.length < 2) return 0f;
+        ByteBuffer bb = ByteBuffer.wrap(pcm16le).order(ByteOrder.LITTLE_ENDIAN);
+        double sum = 0;
+        int n = 0;
+        while (bb.remaining() >= 2 && n < pcm16le.length / 2) {
+            double v = bb.getShort() / 32768.0;
+            sum += v * v;
+            n++;
+        }
+        return n == 0 ? 0f : (float) Math.sqrt(sum / n);
+    }
+
+    /** Roster + WATHE vocabulary prompt for Whisper biasing (F.4); empty when no roster yet. */
+    private static String buildPrompt() {
+        String names = rosterNames;
+        if (names == null || names.isBlank()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("The Last Voyage of the Harpy Express. Passengers: ").append(names).append(". ");
+        sb.append("Terms: ").append(WATHE_TERMS).append('.');
+        return sb.toString();
+    }
+
+    private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes, byte[] rawPcm) {
         try {
             String boundary = "----WatheBotsBoundary" + System.nanoTime();
             ByteArrayOutputStream body = new ByteArrayOutputStream();
+            // Prompt-biasing fields first (whisper.cpp reads initial_prompt, OpenAI-compatible reads prompt).
+            String prompt = buildPrompt();
+            if (!prompt.isEmpty()) {
+                for (String field : new String[]{"initial_prompt", "prompt"}) {
+                    String part = "--" + boundary + "\r\n"
+                            + "Content-Disposition: form-data; name=\"" + field + "\"\r\n\r\n"
+                            + prompt + "\r\n";
+                    body.write(part.getBytes(StandardCharsets.UTF_8));
+                }
+            }
             String header = "--" + boundary + "\r\n"
                     + "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
                     + "Content-Type: audio/wav\r\n\r\n";
@@ -111,7 +164,9 @@ public final class ClientSttCapture {
             JsonObject root = GSON.fromJson(resp.body(), JsonObject.class);
             String text = root != null && root.has("text") ? root.get("text").getAsString().trim() : "";
             if (!text.isEmpty() && ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
-                ClientPlayNetworking.send(new PlayerSpeechPayload(text, false));
+                // isWhisper (P5b): Shift held during PTT, or a genuinely soft voice (RMS heuristic).
+                boolean whisper = WHISPER_HINT.get() || meanRms(rawPcm) < 0.035f;
+                ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper));
             }
         } catch (Exception e) {
             LOGGER.debug("[wathebots-stt] transcription failed: {}", e.getMessage());

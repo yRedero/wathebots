@@ -47,6 +47,8 @@ public class ClientVoiceConfig {
     public String sttEndpoint = "http://localhost:8178/inference";
     /** Uses Simple Voice Chat mic stream when available, with standalone TargetDataLine fallback. */
     public boolean sttUseVoiceChat = true;
+    /** Held with PTT to mark the capture as a whisper ({@code isWhisper=true}); "shift" or "none". */
+    public String sttWhisperModifier = "shift";
 
     // --- UI ---
     public boolean showSubtitles = true;

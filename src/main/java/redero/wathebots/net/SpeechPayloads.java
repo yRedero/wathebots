@@ -180,9 +180,30 @@ public final class SpeechPayloads {
         }
     }
 
+    /**
+     * S2C (P5b F.4): the living roster as a comma-separated name list. Clients feed it
+     * to Whisper as an {@code initial_prompt} so mishearings of bot names are cut at
+     * the source; refreshed on join and at every round start.
+     */
+    public record SpeechRosterPayload(String namesCsv) implements CustomPayload {
+        public static final Id<SpeechRosterPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "speech_roster"));
+
+        public static final PacketCodec<RegistryByteBuf, SpeechRosterPayload> CODEC =
+                PacketCodec.tuple(
+                        PacketCodecs.STRING, SpeechRosterPayload::namesCsv,
+                        SpeechRosterPayload::new);
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
     public static void init() {
         PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(SpeechRosterPayload.ID, SpeechRosterPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechResultPayload.ID, SpeechResultPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(PlayerSpeechPayload.ID, PlayerSpeechPayload.CODEC);
@@ -203,6 +224,36 @@ public final class SpeechPayloads {
         ServerPlayNetworking.registerGlobalReceiver(PlayerSpeechPayload.ID, (payload, ctx) -> {
             redero.wathebots.speech.SpeechNlu.onPlayerSpeech(ctx.player(), payload.transcript(), payload.isWhisper());
         });
+
+        // P5b F.4: hand every joining client the roster for Whisper initial_prompt biasing.
+        net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register(
+                (handler, sender, server) -> pushRoster(handler.getPlayer()));
+    }
+
+    /** Build the roster CSV (living, non-spectating players — bots and humans alike). */
+    public static String rosterCsv(MinecraftServer server) {
+        if (server == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            if (!p.isAlive() || p.isSpectator()) continue;
+            if (!sb.isEmpty()) sb.append(',');
+            sb.append(p.getName().getString());
+        }
+        return sb.toString();
+    }
+
+    /** Push the current roster to one player (join) or everyone (round start). */
+    public static void pushRoster(ServerPlayerEntity target) {
+        if (target == null || target.networkHandler == null) return;
+        if (!ServerPlayNetworking.canSend(target, SpeechRosterPayload.ID)) return;
+        ServerPlayNetworking.send(target, new SpeechRosterPayload(rosterCsv(target.getServer())));
+    }
+
+    public static void broadcastRoster(MinecraftServer server) {
+        if (server == null) return;
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            pushRoster(p);
+        }
     }
 
     public static java.util.List<UUID> llmClients() {
