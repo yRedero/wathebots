@@ -247,8 +247,9 @@ public final class TrainNavGrid {
         int minFootY = Math.min(y, ny);
         int maxFootY = Math.max(y, ny);
         for (int fy = minFootY; fy <= maxFootY; fy++) {
-            // Player hitbox (0.58 wide, 1.75 tall) raised 0.08 off floor so slabs/steps don't false-trigger
-            Box box = new Box(mx - 0.29, fy + 0.08, mz - 0.29, mx + 0.29, fy + 1.80, mz + 0.29);
+            // Player hitbox (0.58 wide, 1.75 tall) raised 0.52 off floor (below vanilla 0.60 auto-step;
+            // jumping is disabled in WATHE) so carpets, slabs, and vestibule door sills don't sever train cars.
+            Box box = new Box(mx - 0.29, fy + 0.52, mz - 0.29, mx + 0.29, fy + 1.80, mz + 0.29);
             int bx0 = (int) Math.floor(box.minX);
             int bx1 = (int) Math.floor(box.maxX);
             int by0 = (int) Math.floor(box.minY);
@@ -925,6 +926,52 @@ public final class TrainNavGrid {
                         int y = pos.getY() + yOff;
                         int z = pos.getZ() + dz;
                         if (isWalkable(x, y, z)) return new BlockPos(x, y, z);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * True when a vanilla player hitbox (0.58x1.75) centered squarely at {@code (x+0.5, y, z+0.5)}
+     * has no collision with feet or head blocks (and is not standing inside a door panel).
+     * Used by wall-rescue and stuck-snap so teleports never land back inside thin wall trim.
+     */
+    public static boolean isCellCenterClear(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null || !world.isChunkLoaded(pos)) return false;
+        BlockState feetState = world.getBlockState(pos);
+        if (feetState.getBlock() instanceof DoorPartBlock) return false;
+        BlockPos headPos = pos.up();
+        BlockState headState = world.getBlockState(headPos);
+        if (headState.getBlock() instanceof DoorPartBlock) return false;
+
+        VoxelShape feetShape = feetState.getCollisionShape(world, pos);
+        VoxelShape headShape = headState.getCollisionShape(world, headPos);
+        Box feetBox = new Box(0.5 - 0.29, 0.05, 0.5 - 0.29, 0.5 + 0.29, 0.99, 0.5 + 0.29);
+        Box headBox = new Box(0.5 - 0.29, 0.01, 0.5 - 0.29, 0.5 + 0.29, 0.80, 0.5 + 0.29);
+        return !intersects(feetShape, feetBox) && !intersects(headShape, headBox);
+    }
+
+    /**
+     * Nearest walkable cell whose exact center is breathable/clear for a centered player hitbox,
+     * optionally excluding {@code exclude} (e.g. the offending cell that just triggered wall-rescue).
+     */
+    public BlockPos nearestClearWalkable(ServerWorld world, BlockPos pos, int radius, BlockPos exclude) {
+        for (int ring = 0; ring <= radius; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                    for (int yOff : new int[]{0, -1, 1}) {
+                        int x = pos.getX() + dx;
+                        int y = pos.getY() + yOff;
+                        int z = pos.getZ() + dz;
+                        if (!isWalkable(x, y, z)) continue;
+                        if (exclude != null && exclude.getX() == x && exclude.getY() == y && exclude.getZ() == z) {
+                            continue;
+                        }
+                        BlockPos candidate = new BlockPos(x, y, z);
+                        if (isCellCenterClear(world, candidate)) return candidate;
                     }
                 }
             }

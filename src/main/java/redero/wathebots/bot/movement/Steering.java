@@ -69,7 +69,12 @@ public class Steering {
     private int hallwayPhraseCooldown;
     private Runnable onHallwayYield;
     private Runnable onRequestRepath;
+    private Runnable onStuckGiveUp;
     private Runnable onEquipKey;
+    private int consecutiveSnaps;
+    private BlockPos lastSnapPos;
+    private long lastSnapLogTick = Long.MIN_VALUE / 4;
+    private int suppressedSnapLogs;
     private int peaceSignTicks;
     private int headNodTicks;
     private int headShakeTicks;
@@ -108,6 +113,8 @@ public class Steering {
         if (bot.hasVehicle()) {
             bot.stopRiding();
         }
+        boolean distinctTarget = this.target == null || target == null
+                || this.target.squaredDistanceTo(target) > 2.25 * 2.25;
         this.target = target;
         this.allowSprint = allowSprint;
         this.stuckAnchor = bot.getPos();
@@ -115,6 +122,10 @@ public class Steering {
         this.stuckStrikes = 0;
         this.backoffTicks = 0;
         this.feelerBias = 0.0f;
+        if (distinctTarget) {
+            this.consecutiveSnaps = 0;
+            this.lastSnapPos = null;
+        }
         clearWaypoints();
     }
 
@@ -148,6 +159,8 @@ public class Steering {
         this.stuckAnchor = null;
         this.stuckWindowTicks = 0;
         this.stuckStrikes = 0;
+        this.consecutiveSnaps = 0;
+        this.lastSnapPos = null;
         this.backoffTicks = 0;
         this.yieldTicks = 0;
         this.feelerBias = 0.0f;
@@ -166,6 +179,10 @@ public class Steering {
 
     public void setOnRequestRepath(Runnable callback) {
         this.onRequestRepath = callback;
+    }
+
+    public void setOnStuckGiveUp(Runnable callback) {
+        this.onStuckGiveUp = callback;
     }
 
     public void setOnEquipKey(Runnable callback) {
@@ -553,19 +570,57 @@ public class Steering {
                     actionPack.setStrafing(slide);
                     backoffStrafe = slide;
                 } else {
-                    // Item 3.3: nav-clamped stuck recovery — snap to nearest walkable cell center and repath
+                    // Item 3.3 / P5B3 F2: nav-clamped stuck recovery with per-target give-up escalation
                     var grid = redero.wathebots.nav.NavGridManager.get();
-                    BlockPos safe = grid != null ? grid.nearestWalkable(bot.getBlockPos(), 4) : null;
-                    if (safe != null) {
+                    BlockPos safe = grid != null
+                            ? grid.nearestClearWalkable(bot.getServerWorld(), bot.getBlockPos(), 4, lastSnapPos)
+                            : null;
+                    if (safe == null && grid != null) {
+                        safe = grid.nearestWalkable(bot.getBlockPos(), 4);
+                    }
+                    long tickNow = bot.getServerWorld().getTime();
+                    boolean repeatedSpot = safe != null && safe.equals(lastSnapPos);
+                    consecutiveSnaps++;
+
+                    if (consecutiveSnaps >= 2 || repeatedSpot) {
+                        // Escalate: abandon unreachable goal instead of snapping in place forever
+                        if (tickNow - lastSnapLogTick >= 100L) {
+                            String extra = suppressedSnapLogs > 0 ? " (suppressed " + suppressedSnapLogs + ")" : "";
+                            redero.wathebots.WatheBots.LOGGER.info(
+                                    "[wathebots] {} stuck give-up after {} snaps near {}{}",
+                                    bot.getName().getString(),
+                                    consecutiveSnaps,
+                                    safe != null ? safe.toShortString() : bot.getBlockPos().toShortString(),
+                                    extra);
+                            lastSnapLogTick = tickNow;
+                            suppressedSnapLogs = 0;
+                        } else {
+                            suppressedSnapLogs++;
+                        }
+                        if (onStuckGiveUp != null) {
+                            onStuckGiveUp.run();
+                        } else {
+                            stop();
+                        }
+                    } else if (safe != null) {
                         bot.teleport(bot.getServerWorld(),
                                 safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5,
                                 bot.getYaw(), bot.getPitch());
                         bot.velocityModified = true;
                         clearWaypoints();
                         stuckStrikes = 0;
+                        lastSnapPos = safe.toImmutable();
                         actionPack.setSprinting(false);
-                        redero.wathebots.WatheBots.LOGGER.info(
-                                "[wathebots] {} stuck snap+repath to {}", bot.getName().getString(), safe.toShortString());
+                        if (tickNow - lastSnapLogTick >= 100L) {
+                            String extra = suppressedSnapLogs > 0 ? " (suppressed " + suppressedSnapLogs + ")" : "";
+                            redero.wathebots.WatheBots.LOGGER.info(
+                                    "[wathebots] {} stuck snap+repath to {}{}",
+                                    bot.getName().getString(), safe.toShortString(), extra);
+                            lastSnapLogTick = tickNow;
+                            suppressedSnapLogs = 0;
+                        } else {
+                            suppressedSnapLogs++;
+                        }
                         if (onRequestRepath != null) onRequestRepath.run();
                     } else {
                         backoffTicks = BACKOFF_DURATION_TICKS;
@@ -575,6 +630,8 @@ public class Steering {
                 }
             } else {
                 stuckStrikes = 0;
+                consecutiveSnaps = 0;
+                lastSnapPos = null;
             }
             stuckAnchor = now;
             stuckWindowTicks = 0;

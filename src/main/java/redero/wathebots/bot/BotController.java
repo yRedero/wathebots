@@ -131,6 +131,19 @@ public class BotController {
     private int unburyCounter;
     private int buriedSamples;
     private Vec3d lastSafePos;
+    // P5B3 F1: wall-rescue cooldown, same-cell escalation & log rate-limit
+    private long wallRescueCooldownUntilTick = 0L;
+    private long lastWallRescueTick = Long.MIN_VALUE / 4;
+    private long lastWallRescueLogTick = Long.MIN_VALUE / 4;
+    private int suppressedWallRescueLogs = 0;
+    private BlockPos lastWallRescueCell;
+    private int sameCellWallRescues = 0;
+    // P5B3 F2: unreachable goal blacklist + PARTIAL-path strike escalation
+    private static final long UNREACHABLE_GOAL_TTL_TICKS = 20L * 30L;
+    private final Map<BlockPos, Long> unreachableGoals = new HashMap<>();
+    private BlockPos lastPartialGoalBucket;
+    private int consecutivePartialStrikes = 0;
+    private long lastPartialLogTick = Long.MIN_VALUE / 4;
 
     // Peace-sign mirroring (crouch-spam detection for nearby players)
     private final Map<UUID, Boolean> lastSneakState = new HashMap<>();
@@ -158,6 +171,7 @@ public class BotController {
             Vec3d t = steering.target();
             if (t != null) moveTo(t, false);
         });
+        this.steering.setOnStuckGiveUp(this::onStuckGiveUp);
         this.steering.setOnEquipKey(() -> requestHoldItem(12));
         // Hash-seeded idle offsets so 8 bots never glance/small-talk on the same tick.
         this.nextIdleLookTick = this.random.nextInt(95);
@@ -193,6 +207,13 @@ public class BotController {
         this.contrabandHeldNoWindowTicks = 0;
         this.watchdogCooldownTicks = 0;
         this.outsideSpotCooldown.clear();
+        this.unreachableGoals.clear();
+        this.wallRescueCooldownUntilTick = 0L;
+        this.sameCellWallRescues = 0;
+        this.lastWallRescueCell = null;
+        this.suppressedWallRescueLogs = 0;
+        this.lastPartialGoalBucket = null;
+        this.consecutivePartialStrikes = 0;
         this.llmFollowId = null;
         this.llmFollowTicks = 0;
         this.llmInvestigatePos = null;
@@ -1163,13 +1184,73 @@ public class BotController {
         }
     }
 
+    private static BlockPos goalBucket(BlockPos pos) {
+        return new BlockPos(pos.getX() >> 1, pos.getY(), pos.getZ() >> 1);
+    }
+
+    private boolean isGoalBlacklisted(BlockPos goal, long now) {
+        if (goal == null) return false;
+        Long until = unreachableGoals.get(goalBucket(goal));
+        if (until == null) return false;
+        if (now >= until) {
+            unreachableGoals.remove(goalBucket(goal));
+            return false;
+        }
+        return true;
+    }
+
+    private void blacklistGoal(BlockPos goal, long now) {
+        if (goal == null) return;
+        if (unreachableGoals.size() > 32) {
+            unreachableGoals.entrySet().removeIf(e -> now >= e.getValue());
+        }
+        unreachableGoals.put(goalBucket(goal), now + UNREACHABLE_GOAL_TTL_TICKS);
+    }
+
+    /** Abandon an unreachable/pinched target, blacklist it for 30s, and pick a fresh reachable anchor. */
+    private void onStuckGiveUp() {
+        long now = bot.getServerWorld().getTime();
+        BlockPos failed = navGoal != null
+                ? navGoal
+                : (steering.target() != null ? BlockPos.ofFloored(steering.target()) : null);
+        blacklistGoal(failed, now);
+        steering.stop();
+        navGoal = null;
+        AsyncPathfinder.cancel(bot.getUuid());
+        goalTimerTicks = 0;
+        pauseTicks = Math.max(pauseTicks, 15);
+        consecutivePartialStrikes = 0;
+        lastPartialGoalBucket = null;
+        pickReachableEscape();
+    }
+
+    private void pickReachableEscape() {
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return;
+        long now = bot.getServerWorld().getTime();
+        for (int attempt = 0; attempt < 4; attempt++) {
+            BlockPos escape = grid.randomReachableFrom(bot.getBlockPos(), 4.0, 16.0, random);
+            if (escape != null && !isGoalBlacklisted(escape, now)
+                    && TrainNavGrid.isCellCenterClear(bot.getServerWorld(), escape)) {
+                moveTo(new Vec3d(escape.getX() + 0.5, escape.getY(), escape.getZ() + 0.5), false);
+                return;
+            }
+        }
+    }
+
     public void moveTo(Vec3d goal, boolean allowSprint) {
+        BlockPos goalPos = BlockPos.ofFloored(goal);
+        long now = bot.getServerWorld().getTime();
+        if (isGoalBlacklisted(goalPos, now)) {
+            LOGGER.debug("[wathebots] {} skipping blacklisted goal {}", name, goalPos.toShortString());
+            return;
+        }
         steering.setTarget(goal, allowSprint);
         navGoal = null;
         TrainNavGrid grid = NavGridManager.get();
         if (grid == null || bot.squaredDistanceTo(goal) < 14.0 * 14.0) return; // short hop: direct steering suffices
         navGoal = AsyncPathfinder.request(bot.getUuid(), grid,
-                BlockPos.ofFloored(bot.getPos()), BlockPos.ofFloored(goal),
+                BlockPos.ofFloored(bot.getPos()), goalPos,
                 collectKeyNames(), doorsUnlockable(), canUseRoof());
     }
 
@@ -1178,12 +1259,41 @@ public class BotController {
         AsyncPathfinder.markDrained(result.botId());
         if (navGoal == null || !navGoal.equals(result.goal())) return; // stale or superseded
         if (!steering.hasTarget()) return;
-        steering.setWaypoints(result.path());
+        long now = bot.getServerWorld().getTime();
         if (result.complete()) {
+            consecutivePartialStrikes = 0;
+            lastPartialGoalBucket = null;
+            steering.setWaypoints(result.path());
             LOGGER.debug("[wathebots] {} got path to {} ({} waypoints)", name, result.goal(), result.path().size());
         } else {
-            LOGGER.info("[wathebots] {} path to {} PARTIAL ({} waypoints — goal beyond the sampled frontier?)",
-                    name, result.goal(), result.path().size());
+            if (now - lastPartialLogTick >= 200L) {
+                LOGGER.info("[wathebots] {} path to {} PARTIAL ({} waypoints)",
+                        name, result.goal(), result.path().size());
+                lastPartialLogTick = now;
+            } else {
+                LOGGER.debug("[wathebots] {} path to {} PARTIAL ({} waypoints)",
+                        name, result.goal(), result.path().size());
+            }
+            if (result.path().size() <= 2) {
+                BlockPos bucket = goalBucket(result.goal());
+                if (bucket.equals(lastPartialGoalBucket)) {
+                    consecutivePartialStrikes++;
+                } else {
+                    lastPartialGoalBucket = bucket;
+                    consecutivePartialStrikes = 1;
+                }
+                if (consecutivePartialStrikes >= 2) {
+                    blacklistGoal(result.goal(), now);
+                    steering.stop();
+                    navGoal = null;
+                    goalTimerTicks = 0;
+                    consecutivePartialStrikes = 0;
+                    lastPartialGoalBucket = null;
+                    pickReachableEscape();
+                    return;
+                }
+            }
+            steering.setWaypoints(result.path());
         }
     }
 
@@ -1609,18 +1719,22 @@ public class BotController {
     // ------------------------------------------------------------------ Item 3.4: proactive wall-suffocation rescue
 
     /**
-     * Per-tick wall-suffocation guard: uses cheap grid lookup + {@code isInsideWall()} / wall-damage
-     * check to teleport a wall-pinned bot cleanly to {@code grid.nearestWalkable(pos, 4)} center.
+     * Per-tick wall-suffocation guard (P5B3 F1): cooldown + center-breathable destination verification
+     * + escalating rescue (r=4 excluding offending cell -> r=8 / lastSafePos -> reachable anchor) + log rate-limit.
      */
     private void guardAgainstWallSuffocation() {
         if (roofPhase != RoofPhase.NONE) return; // roof state machine intentionally steps on narrow ledges
         ServerWorld world = bot.getServerWorld();
-        BlockPos feetPos = bot.getBlockPos();
-        TrainNavGrid grid = NavGridManager.get();
+        long now = world.getTime();
 
         boolean inWallDamage = bot.hurtTime > 0 && bot.getRecentDamageSource() != null
                 && "inWall".equals(bot.getRecentDamageSource().getName());
-        boolean trapped = inWallDamage || bot.isInsideWall();
+        if (!inWallDamage && now < wallRescueCooldownUntilTick) return;
+
+        BlockPos feetPos = bot.getBlockPos();
+        TrainNavGrid grid = NavGridManager.get();
+        boolean insideWall = bot.isInsideWall();
+        boolean trapped = inWallDamage || insideWall;
 
         // Cheap grid check when grounded: if feet cell is non-walkable in a completed grid, verify collision
         if (!trapped && bot.isOnGround() && grid != null && grid.isComplete()
@@ -1637,21 +1751,68 @@ public class BotController {
         }
         if (!trapped) return;
 
-        BlockPos safe = grid != null ? grid.nearestWalkable(feetPos, 4) : null;
-        Vec3d dest = safe != null
-                ? new Vec3d(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5)
-                : findBreathableSpot(world, lastSafePos != null ? lastSafePos : bot.getPos());
+        if (feetPos.equals(lastWallRescueCell) && (now - lastWallRescueTick) <= 120L) {
+            sameCellWallRescues++;
+        } else {
+            lastWallRescueCell = feetPos.toImmutable();
+            sameCellWallRescues = 1;
+        }
+        lastWallRescueTick = now;
+
+        // Escalate away from offending cell so a tight trim block can never oscillate 20x/sec
+        Vec3d dest = null;
+        if (sameCellWallRescues >= 3 && grid != null && grid.isComplete()) {
+            BlockPos anchor = grid.randomReachableFrom(feetPos, 3.0, 12.0, random);
+            if (anchor != null && TrainNavGrid.isCellCenterClear(world, anchor)) {
+                dest = new Vec3d(anchor.getX() + 0.5, anchor.getY(), anchor.getZ() + 0.5);
+            }
+        }
+        if (dest == null && sameCellWallRescues >= 2) {
+            BlockPos wider = grid != null ? grid.nearestClearWalkable(world, feetPos, 8, feetPos) : null;
+            if (wider != null) {
+                dest = new Vec3d(wider.getX() + 0.5, wider.getY(), wider.getZ() + 0.5);
+            } else if (lastSafePos != null && lastSafePos.squaredDistanceTo(bot.getPos()) > 2.25) {
+                dest = findBreathableSpot(world, lastSafePos);
+            }
+        }
+        if (dest == null) {
+            BlockPos exclude = (insideWall || sameCellWallRescues >= 1) ? feetPos : null;
+            BlockPos safe = grid != null ? grid.nearestClearWalkable(world, feetPos, 4, exclude) : null;
+            if (safe != null) {
+                dest = new Vec3d(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5);
+            } else {
+                dest = findBreathableSpot(world, lastSafePos != null ? lastSafePos : bot.getPos());
+            }
+        }
         if (dest == null) return;
 
         if (bot.hasVehicle()) bot.stopRiding();
         bot.teleport(world, dest.x, dest.y, dest.z, bot.getYaw(), bot.getPitch());
         bot.velocityModified = true;
-        steering.holdStill();
-        steering.clearWaypoints();
+        if (sameCellWallRescues >= 2) {
+            blacklistGoal(navGoal, now);
+            steering.stop();
+            goalTimerTicks = 0;
+        } else {
+            steering.holdStill();
+            steering.clearWaypoints();
+        }
         navGoal = null;
         AsyncPathfinder.cancel(bot.getUuid());
         lastSafePos = dest;
-        LOGGER.info("[wathebots] {} rescued from wall at {}", name, feetPos.toShortString());
+        wallRescueCooldownUntilTick = now + (sameCellWallRescues >= 3 ? 60L : 20L);
+
+        if (now - lastWallRescueLogTick >= 100L) {
+            String extra = suppressedWallRescueLogs > 0 ? " (suppressed " + suppressedWallRescueLogs + ")" : "";
+            LOGGER.info("[wathebots] {} rescued from wall at {} -> {} (lvl {}){}",
+                    name, feetPos.toShortString(), BlockPos.ofFloored(dest).toShortString(), sameCellWallRescues, extra);
+            lastWallRescueLogTick = now;
+            suppressedWallRescueLogs = 0;
+        } else {
+            suppressedWallRescueLogs++;
+            LOGGER.debug("[wathebots] {} rescued from wall at {} -> {} (lvl {})",
+                    name, feetPos.toShortString(), BlockPos.ofFloored(dest).toShortString(), sameCellWallRescues);
+        }
     }
 
     // ------------------------------------------------------------------ Item 6.2: outside/roof suspicion scan
