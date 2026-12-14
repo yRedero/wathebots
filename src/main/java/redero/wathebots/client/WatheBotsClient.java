@@ -31,8 +31,9 @@ import java.util.concurrent.CompletableFuture;
  *   <li>Runs {@link ClientLlmWorker} off-thread when assigned an {@link SpeechPayloads.LlmJobPayload}.</li>
  *   <li>Plays finalized {@link SpeechPayloads.BotUtterancePayload} via 3D {@link SpatialAudioEngine}
  *       (Sound Physics Remastered compatible), optional chat subtitles, and {@link PhraseHudRenderer}.</li>
- *   <li>Captures Push-to-Talk microphone input via {@link ClientSttCapture} (defaults to {@code V} key)
- *       with live actionbar meter and phrase-by-phrase HUD above the hotbar.</li>
+ *   <li>Captures live microphone audio via Simple Voice Chat ({@link WatheBotsVoicechatPlugin})
+ *       with standalone Push-to-Talk fallback rebound to {@code B} (avoiding SVC's {@code V} GUI key),
+ *       and renders both STT status and phrase-by-phrase transcripts in {@link PhraseHudRenderer}.</li>
  * </ul>
  */
 public class WatheBotsClient implements ClientModInitializer {
@@ -60,10 +61,11 @@ public class WatheBotsClient implements ClientModInitializer {
                     return 1;
                 })));
 
+        // P5B3: Rebound off V (Simple Voice Chat's default GUI keybind) to B for standalone fallback PTT
         pttKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.wathebots.stt_ptt",
                 InputUtil.Type.KEYSYM,
-                GLFW.GLFW_KEY_V,
+                GLFW.GLFW_KEY_B,
                 "category.wathebots.voice"));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
@@ -78,6 +80,7 @@ public class WatheBotsClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             PhraseHudRenderer.clear();
+            ClientSttCapture.reset();
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
         });

@@ -25,6 +25,13 @@ repositories {
             includeGroupByRegex "org\\.ladysnake.*"
         }
     }
+    maven {
+        name = "henkelmax.public"
+        url = "https://maven.maxhenkel.de/repository/public"
+        content {
+            includeGroup "de.maxhenkel.voicechat"
+        }
+    }
 }
 
 dependencies {
@@ -47,6 +54,9 @@ dependencies {
 
     // Carpet (fake players) — provided by the server, not embedded
     modImplementation "maven.modrinth:carpet:${project.carpet_version}"
+
+    // Simple Voice Chat API (optional soft-dependency for client mic capture; zero runtime requirement when absent)
+    compileOnly "de.maxhenkel.voicechat:voicechat-api:2.5.0"
 }
 
 def resourceProperties = [

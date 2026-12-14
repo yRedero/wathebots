@@ -33,18 +33,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Push-to-Talk microphone capture → local Whisper STT HTTP server ({@code whisper.cpp}
- * {@code whisper-server} on {@code :8178/inference} or OpenAI-compatible {@code /v1/audio/transcriptions})
- * → sends {@link PlayerSpeechPayload} to the server so nearby bots hear and reply!
+ * Client-side Speech-to-Text capture supporting TWO paths:
+ * <ol>
+ *   <li><b>Primary (Simple Voice Chat):</b> receives 48 kHz mono PCM directly from
+ *       {@link WatheBotsVoicechatPlugin} ({@code ClientSoundEvent}), downsamples 3:1 to 16 kHz,
+ *       segments utterances on a 650 ms silence gap (or 8 s max), respects SVC's own PTT/VAD/mute/whisper,
+ *       and avoids mic contention &amp; {@code V}-key collision completely.</li>
+ *   <li><b>Fallback (standalone PTT):</b> when SVC is absent or {@code sttUseVoiceChat = false},
+ *       captures 16 kHz mono PCM from {@link TargetDataLine} while the fallback PTT key ({@code B})
+ *       is held.</li>
+ * </ol>
  *
- * <p>P5B2 upgrades:
- * <ul>
- *   <li>Live actionbar mic level meter ({@code ● Listening [▮▮▮▯▯]}) while PTT is held.</li>
- *   <li>Explicit error states (no mic, clip too short, Whisper offline, nothing heard).</li>
- *   <li>Optional {@code sttMicDevice} substring selection across system mixers.</li>
- *   <li>Fixes quiet-mic auto-whisper bug: RMS heuristic gated behind {@code sttAutoWhisperByRms} (default false).</li>
- *   <li>Local {@code [STT]} chat echo + feeds {@link PhraseHudRenderer} above the hotbar.</li>
- * </ul>
+ * <p>All live feedback (mic meter, transcribing state, Whisper errors, recognized transcript) renders
+ * directly inside {@link PhraseHudRenderer} so it stays visible during live WATHE rounds where vanilla
+ * hotbar/actionbar and player chat are hidden.
  */
 public final class ClientSttCapture {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-stt");
@@ -53,23 +55,34 @@ public final class ClientSttCapture {
     private static final int MAX_SECONDS = 8;
     private static final int MAX_BYTES = SAMPLE_RATE * 2 * MAX_SECONDS;
     private static final int MIN_BYTES = SAMPLE_RATE * 2 / 3; // ~0.33s minimum
+    private static final long SVC_SILENCE_FLUSH_MS = 650L;
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2))
+            .connectTimeout(Duration.ofSeconds(3))
             .build();
     private static final ExecutorService EXEC = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "wathebots-stt-worker");
         t.setDaemon(true);
         return t;
     });
+
+    // Standalone TargetDataLine PTT state
     private static final AtomicBoolean RECORDING = new AtomicBoolean(false);
+    private static final AtomicBoolean WHISPER_HINT = new AtomicBoolean(false);
+
+    // Simple Voice Chat ClientSoundEvent capture state (48 kHz -> 16 kHz)
+    private static final AtomicBoolean SVC_CONNECTED = new AtomicBoolean(false);
+    private static final AtomicBoolean SVC_ACTIVE = new AtomicBoolean(false);
+    private static final AtomicBoolean SVC_WHISPER = new AtomicBoolean(false);
+    private static final Object SVC_LOCK = new Object();
+    private static final ByteArrayOutputStream SVC_PCM = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
+    private static volatile long svcLastFrameMs = 0L;
+
     /** P5b F.4: roster CSV pushed by the server (SpeechRosterPayload) for prompt biasing. */
     private static volatile String rosterNames = "";
-    /** Shift was held at some point during the current capture → whisper candidate. */
-    private static final AtomicBoolean WHISPER_HINT = new AtomicBoolean(false);
-    /** Rolling chunk RMS updated while recording for the live actionbar meter. */
+    /** Rolling chunk RMS updated while recording (either SVC or standalone) for the live HUD meter. */
     private static volatile float liveRms = 0f;
-    /** Tracks whether the actionbar currently holds our Listening indicator so we clear it cleanly. */
+    /** Tracks whether the HUD status slot currently holds our Listening bar so we clear only that. */
     private static volatile boolean showingListeningBar = false;
 
     /** Fixed WATHE vocabulary appended to every prompt (names come from the roster push). */
@@ -92,16 +105,116 @@ public final class ClientSttCapture {
         rosterNames = namesCsv == null ? "" : namesCsv;
     }
 
-    /** Called every client tick while PTT is held; latches the whisper modifier. */
+    /** Called by {@link WatheBotsVoicechatPlugin} on SVC connect/disconnect. */
+    public static void setVoicechatConnected(boolean connected) {
+        SVC_CONNECTED.set(connected);
+        if (!connected) {
+            clearSvcBuffer();
+        }
+        LOGGER.info("[wathebots-stt] Simple Voice Chat {}", connected ? "connected (mic capture active)" : "disconnected");
+    }
+
+    public static boolean isVoicechatConnected() {
+        return SVC_CONNECTED.get();
+    }
+
+    /** Reset transient buffers on server disconnect. */
+    public static void reset() {
+        RECORDING.set(false);
+        WHISPER_HINT.set(false);
+        clearSvcBuffer();
+        liveRms = 0f;
+        showingListeningBar = false;
+    }
+
+    private static void clearSvcBuffer() {
+        synchronized (SVC_LOCK) {
+            SVC_PCM.reset();
+            SVC_ACTIVE.set(false);
+            SVC_WHISPER.set(false);
+            svcLastFrameMs = 0L;
+        }
+    }
+
+    /**
+     * Called on Simple Voice Chat's audio thread whenever the local player transmits a mic frame
+     * (48 kHz mono 16-bit PCM). Must remain fast &amp; non-blocking.
+     */
+    public static void onVoicechatSoundFrame(short[] pcm48k, boolean isWhispering) {
+        if (pcm48k == null || pcm48k.length < 3) return;
+        ClientVoiceConfig cfg = ClientVoiceConfig.get();
+        if (!cfg.enableStt || !cfg.sttUseVoiceChat) return;
+        if (RECORDING.get()) return; // standalone fallback PTT currently owns capture
+
+        // Downsample 48 kHz -> 16 kHz (3:1 integer decimation with 3-tap box average) + compute RMS
+        int outSamples = pcm48k.length / 3;
+        byte[] down = new byte[outSamples * 2];
+        double sumSq = 0.0;
+        for (int i = 0; i < outSamples; i++) {
+            int base = i * 3;
+            int avg = (pcm48k[base] + pcm48k[base + 1] + pcm48k[base + 2]) / 3;
+            short s = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, avg));
+            down[i * 2] = (byte) (s & 0xFF);
+            down[i * 2 + 1] = (byte) ((s >>> 8) & 0xFF);
+            double norm = s / 32768.0;
+            sumSq += norm * norm;
+        }
+        liveRms = outSamples > 0 ? (float) Math.sqrt(sumSq / outSamples) : 0f;
+
+        byte[] flushNow = null;
+        boolean flushWhisper = false;
+        synchronized (SVC_LOCK) {
+            SVC_PCM.write(down, 0, down.length);
+            svcLastFrameMs = System.currentTimeMillis();
+            SVC_ACTIVE.set(true);
+            if (isWhispering) SVC_WHISPER.set(true);
+            if (SVC_PCM.size() >= MAX_BYTES) {
+                flushNow = SVC_PCM.toByteArray();
+                flushWhisper = SVC_WHISPER.getAndSet(false);
+                SVC_PCM.reset();
+                SVC_ACTIVE.set(false);
+            }
+        }
+        if (flushNow != null) {
+            submitAudioForTranscription(flushNow, flushWhisper, true);
+        }
+    }
+
+    /** Called every client tick while standalone fallback PTT is held; latches the whisper modifier. */
     public static void noteWhisperModifier(boolean shiftDown) {
         if (shiftDown) WHISPER_HINT.set(true);
     }
 
-    /** Per-client-tick HUD update: animates the live mic meter while PTT is held. */
+    /** Per-client-tick HUD update: flushes ended SVC utterances and animates the live mic meter. */
     public static void tickHud(MinecraftClient client) {
         if (client == null || client.player == null) return;
         ClientVoiceConfig cfg = ClientVoiceConfig.get();
-        if (RECORDING.get() && cfg.showSttFeedback) {
+
+        // Check if a Simple Voice Chat utterance just ended (650 ms without frames)
+        if (SVC_ACTIVE.get()) {
+            long idleMs = System.currentTimeMillis() - svcLastFrameMs;
+            if (idleMs >= SVC_SILENCE_FLUSH_MS) {
+                byte[] audio;
+                boolean whisper;
+                synchronized (SVC_LOCK) {
+                    audio = SVC_PCM.toByteArray();
+                    whisper = SVC_WHISPER.getAndSet(false);
+                    SVC_PCM.reset();
+                    SVC_ACTIVE.set(false);
+                }
+                liveRms = 0f;
+                if (audio.length >= MIN_BYTES) {
+                    submitAudioForTranscription(audio, whisper, true);
+                } else if (showingListeningBar) {
+                    showingListeningBar = false;
+                    PhraseHudRenderer.clearSttStatus();
+                }
+            }
+        }
+
+        boolean svcLive = SVC_ACTIVE.get();
+        boolean pttLive = RECORDING.get();
+        if ((pttLive || svcLive) && cfg.showSttFeedback) {
             float rms = liveRms;
             // Scale so normal speaking RMS (~0.02–0.12) fills 3–4 of 5 bars cleanly.
             int filled = Math.min(5, Math.max(0, (int) Math.round((rms / 0.10f) * 5.0f)));
@@ -110,20 +223,29 @@ public final class ClientSttCapture {
             for (int i = 0; i < 5; i++) {
                 bars.append(i < filled ? '\u25AE' : '\u25AF');
             }
-            boolean whisper = WHISPER_HINT.get();
+            boolean whisper = svcLive ? SVC_WHISPER.get() : WHISPER_HINT.get();
             MutableText hud = Text.literal("\u25CF ").formatted(Formatting.RED)
                     .append(Text.literal(whisper ? "Whispering [" : "Listening [").formatted(Formatting.WHITE))
                     .append(Text.literal(bars.toString()).formatted(filled >= 4 ? Formatting.YELLOW : Formatting.GREEN))
                     .append(Text.literal("]").formatted(Formatting.WHITE));
-            client.player.sendMessage(hud, true);
+            if (svcLive) {
+                hud.append(Text.literal(" (SVC)").formatted(Formatting.GRAY));
+            }
+            PhraseHudRenderer.setSttStatus(hud, 400L);
+            if (!cfg.showPhraseHud) {
+                client.player.sendMessage(hud, true);
+            }
             showingListeningBar = true;
         } else if (showingListeningBar) {
             showingListeningBar = false;
-            client.player.sendMessage(Text.empty(), true);
+            PhraseHudRenderer.clearSttStatus();
+            if (!cfg.showPhraseHud) {
+                client.player.sendMessage(Text.empty(), true);
+            }
         }
     }
 
-    /** Start capturing microphone PCM until {@link #stopAndTranscribe()} is called. */
+    /** Start capturing standalone fallback PTT microphone PCM until {@link #stopAndTranscribe()} is called. */
     public static void startRecording() {
         ClientVoiceConfig cfg = ClientVoiceConfig.get();
         if (!cfg.enableStt) return;
@@ -137,7 +259,7 @@ public final class ClientSttCapture {
             if (opened == null) {
                 RECORDING.set(false);
                 liveRms = 0f;
-                showStatusActionbar(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
+                showStatusHud(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
                 return;
             }
             ByteArrayOutputStream pcm = new ByteArrayOutputStream();
@@ -157,7 +279,7 @@ public final class ClientSttCapture {
                 LOGGER.warn("[wathebots-stt] mic capture failed: {}", e.getMessage());
                 RECORDING.set(false);
                 liveRms = 0f;
-                showStatusActionbar(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
+                showStatusHud(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
                 return;
             } finally {
                 RECORDING.set(false);
@@ -166,16 +288,22 @@ public final class ClientSttCapture {
 
             byte[] audio = pcm.toByteArray();
             if (audio.length < MIN_BYTES) {
-                showStatusActionbar(Text.literal("Clip too short").formatted(Formatting.YELLOW));
+                showStatusHud(Text.literal("Clip too short").formatted(Formatting.YELLOW));
                 return;
             }
-            showStatusActionbar(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
-            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio);
+            showStatusHud(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
+            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio, WHISPER_HINT.get(), false);
         });
     }
 
     public static void stopAndTranscribe() {
         RECORDING.set(false);
+    }
+
+    private static void submitAudioForTranscription(byte[] audio, boolean explicitWhisper, boolean fromSvc) {
+        if (audio == null || audio.length < MIN_BYTES) return;
+        showStatusHud(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
+        EXEC.submit(() -> transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio, explicitWhisper, fromSvc));
     }
 
     /**
@@ -271,19 +399,34 @@ public final class ClientSttCapture {
         return ":8178";
     }
 
-    private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes, byte[] rawPcm) {
+    private static String extractTranscript(String rawBody) {
+        if (rawBody == null) return "";
+        String trimmed = rawBody.trim();
+        if (trimmed.isEmpty()) return "";
+        if (trimmed.startsWith("{")) {
+            try {
+                JsonObject root = GSON.fromJson(trimmed, JsonObject.class);
+                if (root != null && root.has("text") && !root.get("text").isJsonNull()) {
+                    return root.get("text").getAsString().trim();
+                }
+            } catch (Exception ignored) {
+                // Fall through to plain-text handling
+            }
+        }
+        return trimmed;
+    }
+
+    private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes, byte[] rawPcm,
+                                          boolean explicitWhisper, boolean fromSvc) {
         try {
             String boundary = "----WatheBotsBoundary" + System.nanoTime();
             ByteArrayOutputStream body = new ByteArrayOutputStream();
-            // Prompt-biasing fields first (whisper.cpp reads initial_prompt, OpenAI-compatible reads prompt).
+            // Request JSON response explicitly (whisper.cpp /inference & OpenAI-compat both honor response_format=json)
+            writeFormField(body, boundary, "response_format", "json");
             String prompt = buildPrompt();
             if (!prompt.isEmpty()) {
-                for (String field : new String[]{"initial_prompt", "prompt"}) {
-                    String part = "--" + boundary + "\r\n"
-                            + "Content-Disposition: form-data; name=\"" + field + "\"\r\n\r\n"
-                            + prompt + "\r\n";
-                    body.write(part.getBytes(StandardCharsets.UTF_8));
-                }
+                writeFormField(body, boundary, "initial_prompt", prompt);
+                writeFormField(body, boundary, "prompt", prompt);
             }
             String header = "--" + boundary + "\r\n"
                     + "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
@@ -294,7 +437,7 @@ public final class ClientSttCapture {
 
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(cfg.sttEndpoint))
-                    .timeout(Duration.ofSeconds(5))
+                    .timeout(Duration.ofSeconds(10))
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                     .build();
@@ -302,42 +445,67 @@ public final class ClientSttCapture {
             HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 LOGGER.warn("[wathebots-stt] HTTP {} from {}", resp.statusCode(), cfg.sttEndpoint);
-                showStatusActionbar(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
+                showStatusHud(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
                         .formatted(Formatting.RED));
                 return;
             }
-            JsonObject root = GSON.fromJson(resp.body(), JsonObject.class);
-            String text = root != null && root.has("text") ? root.get("text").getAsString().trim() : "";
+            String text = extractTranscript(resp.body());
             if (isHallucination(text)) {
-                showStatusActionbar(Text.literal("Nothing heard").formatted(Formatting.GRAY));
+                if (!fromSvc) {
+                    showStatusHud(Text.literal("Nothing heard").formatted(Formatting.GRAY));
+                } else {
+                    clearStatusHud();
+                }
                 return;
             }
-            // isWhisper (P5B2): Shift held during PTT, or RMS heuristic ONLY when explicitly opted in.
-            boolean whisper = WHISPER_HINT.get()
+            boolean whisper = explicitWhisper
                     || (cfg.sttAutoWhisperByRms && meanRms(rawPcm) < 0.035f);
 
+            LOGGER.info("[wathebots-stt] transcribed ({}, whisper={}): \"{}\"",
+                    fromSvc ? "svc" : "ptt", whisper, text);
             showRecognizedFeedback(cfg, text, whisper);
 
-            if (ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
-                ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper));
+            MinecraftClient client = MinecraftClient.getInstance();
+            if (client != null) {
+                client.execute(() -> {
+                    if (ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
+                        ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper));
+                    }
+                });
             }
         } catch (Exception e) {
-            LOGGER.warn("[wathebots-stt] transcription failed: {}", e.getMessage());
-            showStatusActionbar(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
+            LOGGER.warn("[wathebots-stt] transcription failed ({}): {}", cfg.sttEndpoint, e.getMessage());
+            showStatusHud(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
                     .formatted(Formatting.RED));
         }
     }
 
-    private static void showStatusActionbar(Text message) {
-        if (!ClientVoiceConfig.get().showSttFeedback) return;
-        MinecraftClient client = MinecraftClient.getInstance();
-        if (client == null) return;
-        client.execute(() -> {
-            if (client.player != null) {
-                showingListeningBar = false;
-                client.player.sendMessage(message, true);
+    private static void writeFormField(ByteArrayOutputStream body, String boundary, String name, String value)
+            throws java.io.IOException {
+        String part = "--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"
+                + value + "\r\n";
+        body.write(part.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void showStatusHud(Text message) {
+        ClientVoiceConfig cfg = ClientVoiceConfig.get();
+        if (!cfg.showSttFeedback) return;
+        showingListeningBar = false;
+        PhraseHudRenderer.setSttStatus(message, 3500L);
+        if (!cfg.showPhraseHud) {
+            MinecraftClient client = MinecraftClient.getInstance();
+            if (client != null) {
+                client.execute(() -> {
+                    if (client.player != null) client.player.sendMessage(message, true);
+                });
             }
-        });
+        }
+    }
+
+    private static void clearStatusHud() {
+        showingListeningBar = false;
+        PhraseHudRenderer.clearSttStatus();
     }
 
     private static void showRecognizedFeedback(ClientVoiceConfig cfg, String text, boolean whisper) {
@@ -345,19 +513,15 @@ public final class ClientSttCapture {
         if (client == null) return;
         client.execute(() -> {
             showingListeningBar = false;
+            PhraseHudRenderer.clearSttStatus();
             if (cfg.showPhraseHud) {
                 PhraseHudRenderer.pushPlayerTranscript(text, whisper);
             }
             if (cfg.showSttFeedback) {
-                if (client.player != null) {
-                    // Clear the "... Transcribing..." actionbar once the transcript lands
-                    if (cfg.showPhraseHud) {
-                        client.player.sendMessage(Text.empty(), true);
-                    } else {
-                        String prefix = whisper ? "Whispered: \"" : "Heard: \"";
-                        client.player.sendMessage(
-                                Text.literal(prefix + text + "\"").formatted(Formatting.AQUA), true);
-                    }
+                if (client.player != null && !cfg.showPhraseHud) {
+                    String prefix = whisper ? "Whispered: \"" : "Heard: \"";
+                    client.player.sendMessage(
+                            Text.literal(prefix + text + "\"").formatted(Formatting.AQUA), true);
                 }
                 if (cfg.sttChatEcho && client.inGameHud != null) {
                     MutableText chat = Text.literal(whisper ? "[STT/whisper] " : "[STT] ")

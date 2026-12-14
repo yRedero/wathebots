@@ -47,7 +47,7 @@ public class ClientVoiceConfig {
     // --- Local STT (enabled by default; gracefully ignored if port 8178 is offline) ---
     public boolean enableStt = true;
     public String sttEndpoint = "http://localhost:8178/inference";
-    /** Uses Simple Voice Chat mic stream when available, with standalone TargetDataLine fallback. */
+    /** Capture mic audio directly from Simple Voice Chat ClientSoundEvent (recommended in Harpy Express); fallback PTT key is B. */
     public boolean sttUseVoiceChat = true;
     /** Held with PTT to mark the capture as a whisper ({@code isWhisper=true}); "shift" or "none". */
     public String sttWhisperModifier = "shift";

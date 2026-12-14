@@ -17,6 +17,9 @@
     ],
     "client": [
       "redero.wathebots.client.WatheBotsClient"
+    ],
+    "voicechat": [
+      "redero.wathebots.client.WatheBotsVoicechatPlugin"
     ]
   },
   "depends": {
@@ -26,5 +29,8 @@
     "fabric-api": "*",
     "wathe": "*",
     "carpet": "*"
+  },
+  "suggests": {
+    "voicechat": ">=2.5.0"
   }
 }
