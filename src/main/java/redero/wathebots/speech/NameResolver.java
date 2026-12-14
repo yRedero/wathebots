@@ -104,7 +104,7 @@ public final class NameResolver {
         alias("Jack", "jac", "jackie", "jak");
         alias("Katherine", "kate", "kathy", "catherine", "kath", "kathryn");
         alias("Lionel", "lyonel", "lion", "lionell");
-        alias("Mabel", "mable", "may", "mabell");
+        alias("Mabel", "mable", "mabell");
         alias("Nathaniel", "nathan", "nat", "nate", "nathanial");
         alias("Ottoline", "otto", "ottie", "ottilia", "otto line", "ottoline");
         alias("Percival", "percy", "persival", "percivel");
@@ -129,7 +129,7 @@ public final class NameResolver {
         alias("Ignatius", "iggy", "ignatious", "ignatz");
         alias("June", "junie", "joon", "june");
         alias("Kenneth", "ken", "kenny", "kennet", "kennith");
-        alias("Lottie", "lot", "lottie", "charlotte", "lottie");
+        alias("Lottie", "lottie", "charlotte");
         alias("Montgomery", "monty", "montgomry", "montgomerie");
         alias("Nellie", "nell", "nelly", "nelley");
         alias("Otis", "odis", "otter", "oatis", "ottis");
@@ -244,6 +244,16 @@ public final class NameResolver {
                 int allowed = Math.max(1, Math.min(cfg, Math.max(1, token.length() / 4)));
                 if (bestToken != null && bestDist <= allowed && (bestDist == 0 || secondDist - bestDist >= 2)) {
                     hit = byLowerName.get(bestToken);
+                } else if (bestToken != null && bestDist <= allowed) {
+                    // Try contextual facing boost on tied/close fuzzy candidates before giving up
+                    List<ServerPlayerEntity> closeCandidates = new ArrayList<>();
+                    for (Map.Entry<String, ServerPlayerEntity> e : byLowerName.entrySet()) {
+                        if (levenshtein(token, e.getKey()) <= bestDist + 1 && !closeCandidates.contains(e.getValue())) {
+                            closeCandidates.add(e.getValue());
+                        }
+                    }
+                    hit = pickContextual(speaker, closeCandidates);
+                    if (hit == null) nearMissTokens.add(token);
                 } else if (bestToken != null && bestDist <= 2) {
                     nearMissTokens.add(token);
                 }
@@ -269,11 +279,13 @@ public final class NameResolver {
         // A.2: a resolved name is only an ADDRESS when the transcript is actually aimed
         // at it; otherwise it is a mention (witness summons, A.8).
         ServerPlayerEntity addressed = null;
+        int addressedIdx = Integer.MAX_VALUE;
         if (!fromBotUtterance) {
             for (ServerPlayerEntity m : mentioned) {
                 int idx = firstMatchIndex.getOrDefault(m.getUuid(), Integer.MAX_VALUE);
-                if (isAddressForm(tokens, idx)) {
+                if (isAddressForm(transcript, tokens, idx)) {
                     addressed = m;
+                    addressedIdx = idx;
                     break;
                 }
             }
@@ -285,9 +297,22 @@ public final class NameResolver {
         }
 
         if (mentioned.size() > 1) {
-            // "Boris, everyone, listen" or "Boris and Vivian" → group-address semantics,
-            // primary is the explicitly named addressee.
-            return new Resolved(Mode.GROUP, addressed, List.copyOf(mentioned), nearMissTokens);
+            // Only treat as GROUP when a group keyword is present OR a second person is co-addressed at the front
+            // ("Boris and Vivian, listen"). "Boris, shoot Clara!" / "Boris, did you see Clara?" stay Mode.DIRECT!
+            boolean coAddressed = false;
+            for (ServerPlayerEntity m : mentioned) {
+                if (m.getUuid().equals(addressed.getUuid())) continue;
+                int otherIdx = firstMatchIndex.getOrDefault(m.getUuid(), Integer.MAX_VALUE);
+                if (otherIdx == addressedIdx + 2
+                        && addressedIdx + 1 < tokens.size()
+                        && ("and".equals(tokens.get(addressedIdx + 1)) || "or".equals(tokens.get(addressedIdx + 1)))) {
+                    coAddressed = true;
+                    break;
+                }
+            }
+            if (hasGroupKeyword(tokens) || coAddressed) {
+                return new Resolved(Mode.GROUP, addressed, List.copyOf(mentioned), nearMissTokens);
+            }
         }
         return new Resolved(Mode.DIRECT, addressed, List.copyOf(mentioned), nearMissTokens);
     }
@@ -349,12 +374,23 @@ public final class NameResolver {
      * transcript, directly after a greeting prefix, or as a stand-alone call
      * ("Boris!"). "Where is Boris?" is a mention, not an address.
      */
-    private static boolean isAddressForm(List<String> tokens, int matchIndex) {
+    private static boolean isAddressForm(String rawTranscript, List<String> tokens, int matchIndex) {
         if (matchIndex == Integer.MAX_VALUE || tokens.isEmpty()) return false;
         if (tokens.size() == 1) return true;                 // stand-alone call: "Boris!"
         if (matchIndex == 0) return true;                    // "Boris, where were you?"
         // after one greeting prefix: "hey Boris, ..." / "hi Vivian"
-        return matchIndex == 1 && ADDRESS_PREFIXES.contains(tokens.get(0));
+        if (matchIndex == 1 && ADDRESS_PREFIXES.contains(tokens.get(0))) return true;
+        // trailing vocative after a comma: "Where were you, Boris?" / "Did you hear that, Clara!"
+        if (matchIndex == tokens.size() - 1 && rawTranscript != null) {
+            int lastComma = rawTranscript.lastIndexOf(',');
+            if (lastComma >= 0) {
+                String tail = rawTranscript.substring(lastComma + 1).replaceAll("[^a-zA-Z0-9 ]", "").trim();
+                if (!tail.isEmpty() && tail.split("\s+").length <= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Of several weak candidates, the one within 4 blocks facing the speaker wins (A.1.6). */

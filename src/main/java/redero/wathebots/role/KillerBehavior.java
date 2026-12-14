@@ -9,6 +9,9 @@ import dev.doctor4t.wathe.index.WatheItems;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import redero.wathebots.bot.BotController;
+import redero.wathebots.bot.BotMemory;
+import redero.wathebots.bot.BotPersonality;
+import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.bot.BotReportBus;
 import redero.wathebots.config.BotConfig;
 import redero.wathebots.game.WatheActions;
@@ -16,21 +19,33 @@ import redero.wathebots.game.WatheActions;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+import static redero.wathebots.WatheBots.LOGGER;
+
 /**
- * Stealth-aware killer behavior:
+ * Stealth-aware killer behavior with six personality-weighted rotating strategies (P5B2 Item 4):
  * <ul>
- *   <li>Waits out an initial scatter grace period so everyone spreads across the train.</li>
- *   <li>Keeps the knife <b>holstered</b> whenever witnesses are watching.</li>
- *   <li>By default only stabs with <b>0 witnesses</b>. High-{@code crazy} killers may
- *       occasionally risk a kill with <b>1 witness</b> — then immediately frame that
- *       witness on {@link BotReportBus}!</li>
- *   <li>Walks away casually after a kill.</li>
+ *   <li>{@link KillerStrategy#STALK_ISOLATED} — hunts targets with stale/isolated sightings.</li>
+ *   <li>{@link KillerStrategy#POISON_SABOTEUR} — buys and spikes food platters / drink trays.</li>
+ *   <li>{@link KillerStrategy#BLACKOUT_STRIKER} — triggers blackouts and capitalizes aggressively.</li>
+ *   <li>{@link KillerStrategy#FIRECRACKER_LURER} — buys/drops firecrackers for noise-masked strikes.</li>
+ *   <li>{@link KillerStrategy#SOCIAL_BLENDER} — blends into crowds and strikes when groups split.</li>
+ *   <li>{@link KillerStrategy#ROOF_AMBUSH} — capped at 1 ambusher server-wide, ≤5–10% weight, 0% if caution &gt; 0.6.</li>
  * </ul>
  */
 public class KillerBehavior implements RoleBehavior {
+    public enum KillerStrategy {
+        STALK_ISOLATED,
+        POISON_SABOTEUR,
+        BLACKOUT_STRIKER,
+        FIRECRACKER_LURER,
+        SOCIAL_BLENDER,
+        ROOF_AMBUSH
+    }
+
     private static final double STAB_RANGE = 2.8;
     private static final double WITNESS_RANGE = 14.0;
 
@@ -42,11 +57,27 @@ public class KillerBehavior implements RoleBehavior {
     private int rebuyCheckTicks;
     private boolean secretMurderRound;
 
+    private KillerStrategy activeStrategy = KillerStrategy.STALK_ISOLATED;
+    private int strategyTimerTicks;
+    private int roofAmbushCooldownTicks;
+
+    public KillerStrategy activeStrategy() {
+        return activeStrategy;
+    }
+
+    /** Called by {@link BotController} when a roof ambush finishes or aborts so the killer rotates cleanly. */
+    public void onRoofAmbushFinished(BotController ctx) {
+        roofAmbushCooldownTicks = 20 * 65; // 65s cooldown before eligible again
+        rotateStrategy(ctx, true);
+    }
+
     @Override
     public void onStart(BotController ctx) {
         teammates.clear();
         targetId = null;
         reactionTicks = 0;
+        holsterDelayTicks = 0;
+        roofAmbushCooldownTicks = 0;
         // Let the lobby scatter along the train before hunting (20–40s, scaled by personality)
         int baseGrace = 20 * 20;
         int extra = Math.round(ctx.personality.caution * 20 * 18);
@@ -60,25 +91,79 @@ public class KillerBehavior implements RoleBehavior {
             teammates.addAll(game.getAllKillerTeamPlayers());
             teammates.remove(ctx.bot.getUuid());
         }
+
+        activeStrategy = KillerStrategy.STALK_ISOLATED;
+        rotateStrategy(ctx, true); // never start straight into roof ambush during scatter grace
+    }
+
+    private void rotateStrategy(BotController ctx, boolean excludeRoof) {
+        KillerStrategy prev = activeStrategy;
+        BotPersonality p = ctx.personality;
+        BotRegistry reg = BotRegistry.get();
+        int activeAmbushers = reg != null ? reg.countActiveRoofAmbushers() : 0;
+
+        int wStalk = 20 + Math.round(p.crazy * 24.0f + (1.0f - p.caution) * 18.0f);
+        int wPoison = 14 + Math.round(p.skill * 30.0f + p.caution * 10.0f);
+        int wBlackout = 14 + Math.round(p.aggression * 32.0f);
+        int wFirecracker = 12 + Math.round(p.curiosity * 28.0f);
+        int wSocial = 16 + Math.round(p.socialness * 28.0f)
+                + (p.quirk == BotPersonality.Quirk.NOSY || p.quirk == BotPersonality.Quirk.CALM ? 12 : 0);
+
+        // Roof ambush strictly capped: max 1 active globally, 0% if caution > 0.6, <= 5-10% total share
+        boolean roofAllowed = !excludeRoof
+                && activeAmbushers == 0
+                && p.caution <= 0.60f
+                && roofAmbushCooldownTicks <= 0;
+        int otherTotal = wStalk + wPoison + wBlackout + wFirecracker + wSocial;
+        int maxRoofWeight = secretMurderRound
+                ? Math.max(4, otherTotal / 14)   // ~6.5% in secret_murder
+                : Math.max(5, otherTotal / 11);  // ~8.3% in standard murder
+        int wRoof = roofAllowed
+                ? Math.min(maxRoofWeight, Math.max(3, Math.round((1.0f - p.caution) * 12.0f)))
+                : 0;
+
+        int[] weights = {wStalk, wPoison, wBlackout, wFirecracker, wSocial, wRoof};
+        KillerStrategy[] vals = KillerStrategy.values();
+        int total = 0;
+        for (int w : weights) total += w;
+        int roll = ctx.random.nextInt(Math.max(1, total));
+        KillerStrategy chosen = KillerStrategy.STALK_ISOLATED;
+        for (int i = 0; i < vals.length; i++) {
+            roll -= weights[i];
+            if (roll < 0) {
+                chosen = vals[i];
+                break;
+            }
+        }
+        activeStrategy = chosen;
+        // Rotate every 45–75 s (900–1500 ticks)
+        strategyTimerTicks = 900 + ctx.random.nextInt(601);
+        LOGGER.info("[wathebots] {} strategy {} -> {}", ctx.name, prev, activeStrategy);
     }
 
     @Override
     public void tick(BotController ctx) {
         ServerPlayerEntity bot = ctx.bot;
-        ctx.memory.recordVisitedX(bot.getBlockX(), bot.getServerWorld().getTime());
+        long now = bot.getServerWorld().getTime();
+        ctx.memory.recordVisitedX(bot.getBlockX(), now);
 
-        // Periodic killer economy & item decision making
+        if (roofAmbushCooldownTicks > 0) roofAmbushCooldownTicks--;
+        if (--strategyTimerTicks <= 0) {
+            rotateStrategy(ctx, false);
+        }
+
+        // Periodic killer economy & item decision making (guided by active strategy)
         if (--rebuyCheckTicks <= 0) {
             rebuyCheckTicks = 60;
             considerShopPurchases(ctx);
         }
 
-        // Always keep knife holstered while blending in
         boolean knifeReady = WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))
                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE);
 
         if (holsterDelayTicks > 0) {
             holsterDelayTicks--;
+            ctx.requestHoldItem(Math.max(1, holsterDelayTicks));
             if (holsterDelayTicks == 0) {
                 holsterKnife(bot);
             }
@@ -108,6 +193,7 @@ public class KillerBehavior implements RoleBehavior {
             if (!bodies.isEmpty()) {
                 var body = bodies.get(0);
                 if (bot.squaredDistanceTo(body) <= 3.0 * 3.0) {
+                    ctx.requestHoldItem(14);
                     if (WatheActions.tryBagBody(bot, body)) {
                         holsterDelayTicks = 6;
                         return;
@@ -127,6 +213,7 @@ public class KillerBehavior implements RoleBehavior {
             if (bed.isPresent()) {
                 var pos = bed.get();
                 if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
+                    ctx.requestHoldItem(14);
                     if (WatheActions.tryPlaceScorpion(bot, pos)) {
                         holsterDelayTicks = 6;
                         return;
@@ -139,17 +226,22 @@ public class KillerBehavior implements RoleBehavior {
             }
         }
 
-        // Active poison vial use: when alone near an unpoisoned food/drink tray, poison it!
+        // Strategy: POISON_SABOTEUR (or opportunistic poison vial use when alone near an unpoisoned tray)
         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL)) && ctx.canUseRoof()) {
+            int searchRadius = activeStrategy == KillerStrategy.POISON_SABOTEUR ? 24 : 10;
             var tray = redero.wathebots.bot.movement.NavTargets.findNearbyFoodOrDrinkTray(
-                    bot.getServerWorld(), bot.getBlockPos(), ctx.random.nextBoolean(), 10);
+                    bot.getServerWorld(), bot.getBlockPos(), ctx.random.nextBoolean(), searchRadius);
             if (tray.isPresent()) {
                 var pos = tray.get();
                 if (bot.getServerWorld().getBlockEntity(pos) instanceof dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity plate
                         && plate.getPoisoner() == null) {
                     if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
+                        ctx.requestHoldItem(14);
                         if (WatheActions.tryPoisonTray(bot, pos)) {
                             holsterDelayTicks = 6;
+                            if (activeStrategy == KillerStrategy.POISON_SABOTEUR) {
+                                rotateStrategy(ctx, false);
+                            }
                             return;
                         }
                     } else {
@@ -161,20 +253,29 @@ public class KillerBehavior implements RoleBehavior {
             }
         }
 
-        // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door,
-        // jam it open and occasionally wait on the outside bar to ambush investigators!
-        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
+        // Strategy: ROOF_AMBUSH — strictly capped at 1 active ambusher globally (Item 4.1)
+        if (activeStrategy == KillerStrategy.ROOF_AMBUSH
+                && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)
                 && ctx.canUseRoof()) {
-            var grid = redero.wathebots.nav.NavGridManager.get();
-            if (grid != null && grid.isComplete()) {
-                var route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
-                if (route != null && bot.squaredDistanceTo(route.doorPos().toCenterPos()) <= 3.5 * 3.5) {
-                    if (ctx.random.nextFloat() < 0.65f) {
-                        if (ctx.commandClimbRoof(false, true)) return; // outside bar ambush
-                    } else if (WatheActions.tryCrowbarDoor(bot, route.doorPos())) {
-                        holsterDelayTicks = 6;
-                        return;
+            BotRegistry reg = BotRegistry.get();
+            if (reg != null && reg.countActiveRoofAmbushers() >= 1) {
+                // Another killer already claimed the roof ambush slot — rotate immediately
+                rotateStrategy(ctx, true);
+            } else {
+                var grid = redero.wathebots.nav.NavGridManager.get();
+                if (grid != null && grid.isComplete()) {
+                    var route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
+                    if (route != null) {
+                        if (bot.squaredDistanceTo(route.doorPos().toCenterPos()) <= 16.0 * 16.0) {
+                            if (ctx.commandClimbRoof(false, true)) {
+                                return;
+                            }
+                        } else {
+                            ctx.moveTo(route.insideStand().toCenterPos(), false);
+                            ctx.steering.tick();
+                            return;
+                        }
                     }
                 }
             }
@@ -183,7 +284,6 @@ public class KillerBehavior implements RoleBehavior {
         if ((cooldownWalkAwayTicks > 0 && !(blackout && cooldownWalkAwayTicks < 100)) || !knifeReady) {
             if (cooldownWalkAwayTicks > 0) cooldownWalkAwayTicks--;
             holsterKnife(bot);
-            // Panic-sprint away right after a risky kill; walk calmly once composed
             boolean panicSprint = cooldownWalkAwayTicks > 140 && ctx.personality.steadiness < 0.55f;
             ctx.tickWander(panicSprint);
             return;
@@ -196,16 +296,26 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        ServerPlayerEntity target = resolveTarget(ctx);
+        // Strategy: SOCIAL_BLENDER — blend calmly in populated areas until a clean 0-witness opportunity appears
+        if (activeStrategy == KillerStrategy.SOCIAL_BLENDER && !blackout && !lateRound) {
+            ServerPlayerEntity opportunistic = findImmediateZeroWitnessTarget(ctx);
+            if (opportunistic == null) {
+                holsterKnife(bot);
+                ctx.tickWander(false);
+                return;
+            }
+            targetId = opportunistic.getUuid();
+        }
+
+        ServerPlayerEntity target = resolveTarget(ctx, now);
         if (target == null) {
             holsterKnife(bot);
-            // Process-of-elimination sweep: head toward the least-recently-visited car segment
             if (!ctx.steering.hasTarget()) {
                 var grid = redero.wathebots.nav.NavGridManager.get();
                 if (grid != null && grid.isComplete()) {
                     var stats = grid.stats();
                     var unvisitedX = ctx.memory.leastVisitedCarX(
-                            stats.minX() + 10, stats.minX() + stats.sx() - 10, bot.getServerWorld().getTime());
+                            stats.minX() + 10, stats.minX() + stats.sx() - 10, now);
                     if (unvisitedX.isPresent()) {
                         var spot = grid.nearestWalkable(
                                 new net.minecraft.util.math.BlockPos(unvisitedX.get(), bot.getBlockY(), bot.getBlockZ()), 6);
@@ -238,10 +348,13 @@ public class KillerBehavior implements RoleBehavior {
             }
 
             if (!canKill) {
-                // Too many eyes — optionally drop a firecracker distraction, then keep knife hidden
-                if (witnesses.size() >= 2 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
-                        && ctx.random.nextFloat() < 0.35f) {
+                // FIRECRACKER_LURER (or opportunistic): drop firecracker distraction to peel witnesses away
+                float lureChance = activeStrategy == KillerStrategy.FIRECRACKER_LURER ? 0.80f : 0.35f;
+                if (witnesses.size() >= 1 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
+                        && ctx.random.nextFloat() < lureChance) {
+                    ctx.requestHoldItem(14);
                     WatheActions.tryUseFirecracker(bot);
+                    holsterDelayTicks = 6;
                 }
                 holsterKnife(bot);
                 reactionTicks = 0;
@@ -251,11 +364,12 @@ public class KillerBehavior implements RoleBehavior {
                 return;
             }
 
-            WatheActions.selectHotbarSlot(bot, s -> s.isOf(WatheItems.KNIFE));
+            // Item 5.2: request explicit 16t hold window while drawing knife to stab
+            ctx.requestHoldItem(16);
+            WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
             ctx.steering.face(target.getEyePos());
             if (reactionTicks <= 0) {
-                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 26);
-                // In secret_murder everyone is dangerous (incl. roof threats) — react faster
+                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 24);
                 if (secretMurderRound) base = Math.max(5, Math.round(base * 0.7f));
                 reactionTicks = base;
             } else {
@@ -270,14 +384,16 @@ public class KillerBehavior implements RoleBehavior {
                         target.velocityModified = true;
                         bot.swingHand(net.minecraft.util.Hand.MAIN_HAND);
                         targetId = null;
+                        ctx.requestHoldItem(12);
                         holsterDelayTicks = 10;
                         cooldownWalkAwayTicks = 100 + ctx.random.nextInt(120);
+                        rotateStrategy(ctx, false);
                         return;
                     }
+                    ctx.requestHoldItem(12);
                     if (WatheActions.tryStab(bot, target)) {
                         targetId = null;
-                        // Keep the knife visibly drawn briefly before holstering (readable & fair)
-                        holsterDelayTicks = 12 + ctx.random.nextInt(8);
+                        holsterDelayTicks = 12;
                         if (frameWitness != null) {
                             String wName = frameWitness.getName().getString();
                             BotReportBus.reportSighting(
@@ -290,6 +406,8 @@ public class KillerBehavior implements RoleBehavior {
                         }
                         cooldownWalkAwayTicks = (lateRound ? 80 : 160) + ctx.random.nextInt(lateRound ? 90 : 200);
                         ctx.steering.stop();
+                        // Rotate strategy immediately after every kill!
+                        rotateStrategy(ctx, false);
                     }
                     return;
                 }
@@ -297,107 +415,101 @@ public class KillerBehavior implements RoleBehavior {
             return;
         }
 
-        // Stalk toward the target with knife hidden (using A* pathing via moveTo)
+        // Stalk toward the target with empty hands (using A* pathing via moveTo)
         holsterKnife(bot);
         reactionTicks = 0;
         if (!ctx.steering.hasTarget() || ctx.steering.target().squaredDistanceTo(target.getPos()) > 9.0) {
-            ctx.moveTo(target.getPos(), dist > 10.0 && ctx.personality.aggression > 0.5f);
+            boolean sprint = dist > 10.0 && (ctx.personality.aggression > 0.5f
+                    || activeStrategy == KillerStrategy.BLACKOUT_STRIKER && blackout);
+            ctx.moveTo(target.getPos(), sprint);
         }
         ctx.steering.tick();
     }
 
-    /**
-     * Spend killer balance purposefully based on role needs and personality:
-     * 1) Knife first, 2) Lockpick in keys doorMode, 3) Crowbar for exterior/roof access,
-     * 4) Blackout (200) before hunting when bold, 5) Psycho Mode (300) for high-crazy killers.
-     */
+    /** Strategy-guided shop purchases; {@link WatheActions#tryBuy} automatically stows bought items out of hand. */
     private void considerShopPurchases(BotController ctx) {
         ServerPlayerEntity bot = ctx.bot;
         int balance = PlayerShopComponent.KEY.get(bot).balance;
-        if (balance < 25) return;
+        if (balance < 10) return;
 
         // 1. Always secure a knife first (100)
-        if (!WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
+        if (balance >= 100 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
             WatheActions.tryBuy(bot, WatheItems.KNIFE);
             return;
         }
 
-        // 2. In keys mode, buy a lockpick (50) so locked cabin doors don't block hunts
+        // 2. Strategy-specific priority purchase
+        switch (activeStrategy) {
+            case POISON_SABOTEUR -> {
+                if (balance >= 100 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))) {
+                    WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
+                    return;
+                }
+            }
+            case BLACKOUT_STRIKER -> {
+                if (balance >= 200 && cooldownWalkAwayTicks <= 60) {
+                    WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
+                    return;
+                }
+            }
+            case FIRECRACKER_LURER -> {
+                if (balance >= 10 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
+                    WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
+                    return;
+                }
+            }
+            case ROOF_AMBUSH -> {
+                if (balance >= 25 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))) {
+                    WatheActions.tryBuy(bot, WatheItems.CROWBAR);
+                    return;
+                }
+            }
+            default -> {}
+        }
+
+        // 3. General utility purchases
         if ("keys".equalsIgnoreCase(BotConfig.get().doorMode)
                 && balance >= 50
                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.LOCKPICK))) {
             WatheActions.tryBuy(bot, WatheItems.LOCKPICK);
             return;
         }
-
-        // 3. Aggressive or crazy killers buy a crowbar (25) to open exterior/roof routes
-        if (balance >= 75
-                && (ctx.personality.aggression > 0.45f || ctx.personality.crazy > 0.35f)
-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))) {
-            WatheActions.tryBuy(bot, WatheItems.CROWBAR);
-            return;
-        }
-
-        // 3b. Distraction firecracker (10)
-        if (balance >= 10
-                && ctx.personality.aggression > 0.35f
-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
-            WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
-            return;
-        }
-
-        // 3c. Patient/cautious killers buy a Poison Vial (100) to spike food platters or drink trays
-        if (balance >= 100
-                && ctx.personality.caution > 0.45f
-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))
-                && ctx.random.nextFloat() < 0.45f) {
-            WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
-            return;
-        }
-
-        // 3d. Tricky killers buy a Scorpion (150) to trap a cabin bed
-        if (balance >= 150
-                && ctx.personality.crazy > 0.40f
+        if (balance >= 150 && ctx.personality.crazy > 0.45f
                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.SCORPION))
-                && ctx.random.nextFloat() < 0.35f) {
+                && ctx.random.nextFloat() < 0.30f) {
             WatheActions.tryBuy(bot, WatheItems.SCORPION);
             return;
         }
-
-        // 4. High-caution killers buy a Body Bag (200) to clean up evidence
-        if (balance >= 200
-                && ctx.personality.caution > 0.55f
+        if (balance >= 200 && ctx.personality.caution > 0.55f
                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.BODY_BAG))) {
             WatheActions.tryBuy(bot, WatheItems.BODY_BAG);
             return;
         }
-
-        // 5. High-crazy killers with 300+ may trigger Psycho Mode
-        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.35f) {
+        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.30f) {
             WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE);
             return;
         }
-
-        // 6. Bold killers with 200+ trigger a Blackout right before hunting
         if (balance >= 200 && cooldownWalkAwayTicks <= 40
-                && ctx.personality.aggression > 0.4f && ctx.random.nextFloat() < 0.4f) {
+                && ctx.personality.aggression > 0.45f && ctx.random.nextFloat() < 0.35f) {
             WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
         }
     }
 
     private void holsterKnife(ServerPlayerEntity bot) {
-        if (bot.getMainHandStack().isOf(WatheItems.KNIFE)) {
-            int safe = WatheActions.selectHotbarSlot(bot, s -> !s.isOf(WatheItems.KNIFE));
-            if (safe < 0) {
-                // Pick an empty slot so we aren't openly carrying the knife
-                for (int i = 0; i < 9; i++) {
-                    if (bot.getInventory().getStack(i).isEmpty()) {
-                        bot.getInventory().selectedSlot = i;
-                        break;
-                    }
-                }
+        WatheActions.enforceEmptyHand(bot, true);
+    }
+
+    private ServerPlayerEntity findImmediateZeroWitnessTarget(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (teammates.contains(other.getUuid())) continue;
+            if (other.squaredDistanceTo(bot) <= 4.5 * 4.5 && bot.canSee(other)
+                    && findWitnesses(bot, other).isEmpty()) {
+                return other;
             }
         }
+        return null;
     }
 
     private List<ServerPlayerEntity> findWitnesses(ServerPlayerEntity killer, ServerPlayerEntity target) {
@@ -414,7 +526,7 @@ public class KillerBehavior implements RoleBehavior {
         return result;
     }
 
-    private ServerPlayerEntity resolveTarget(BotController ctx) {
+    private ServerPlayerEntity resolveTarget(BotController ctx, long now) {
         ServerPlayerEntity bot = ctx.bot;
         ServerWorld world = bot.getServerWorld();
         if (targetId != null) {
@@ -427,7 +539,6 @@ public class KillerBehavior implements RoleBehavior {
 
         UUID knownVig = ctx.memory.knownVigilanteId().orElse(null);
 
-        // Prefer isolated targets (fewer nearby players)
         ServerPlayerEntity best = null;
         double bestScore = Double.MAX_VALUE;
         for (ServerPlayerEntity candidate : world.getPlayers()) {
@@ -440,11 +551,19 @@ public class KillerBehavior implements RoleBehavior {
                 if (other.distanceTo(candidate) < WITNESS_RANGE) nearby++;
             }
             double score = dist + nearby * 18.0;
-            // Avoid the known vigilante (strongly deprioritize unless desperate/isolated!)
+
+            // D7 / Item 4.4: STALK_ISOLATED prefers targets whose latestSighting is stale or isolated
+            if (activeStrategy == KillerStrategy.STALK_ISOLATED) {
+                Optional<BotMemory.Sighting> last = ctx.memory.latestSighting(candidate.getUuid());
+                if (last.isEmpty() || (now - last.get().tick()) > 20L * 25L) {
+                    score -= 10.0;
+                }
+                if (nearby == 0) score -= 12.0;
+            }
+
             if (knownVig != null && candidate.getUuid().equals(knownVig)) {
                 score += 35.0;
             }
-            // Teammate opportunity: prioritize a civilian currently near a killer teammate (double-team!)
             for (UUID mateId : teammates) {
                 ServerPlayerEntity mate = world.getServer().getPlayerManager().getPlayer(mateId);
                 if (mate != null && mate.isAlive() && !mate.isSpectator()
@@ -453,7 +572,6 @@ public class KillerBehavior implements RoleBehavior {
                     break;
                 }
             }
-            // Killer instinct: prioritize targets with low mood (easier to isolate/gaslight!)
             try {
                 float mood = dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(candidate).getMood();
                 if (mood < 0.55f) score -= 10.0;

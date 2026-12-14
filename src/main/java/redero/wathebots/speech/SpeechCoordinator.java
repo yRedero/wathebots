@@ -37,7 +37,10 @@ import static redero.wathebots.WatheBots.LOGGER;
 public final class SpeechCoordinator {
     /** Clue types that always mean "a player is waiting" → conversational lane. */
     private static final Set<String> CONVERSATIONAL_CLUE_TYPES = Set.of(
-            "PLAYER_CONVERSATION", "GASLIGHT_DEFENSE", "MANUAL_SAY");
+            "PLAYER_CONVERSATION", "GASLIGHT_DEFENSE", "MANUAL_SAY",
+            "PERSUASION_AGREE_SHOOT", "PERSUASION_HESITATE_NEED_PROOF",
+            "PERSUASION_REFUSE_TRUST_TARGET", "PERSUASION_REFUSE_SUSPECT_SPEAKER",
+            "PERSUASION_NO_GUN");
 
     private static final Pattern ACTION_TAG = Pattern.compile("\\[ACTION:([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern LEAKED_HEADER = Pattern.compile("^(?:Tone|Event|Context|Recent clues)\\s*:.*$", Pattern.CASE_INSENSITIVE);
@@ -124,8 +127,9 @@ public final class SpeechCoordinator {
         if (server == null) return;
         long now = speaker.bot.getServerWorld().getTime();
 
-        boolean conversational = promptedById != null
-                || CONVERSATIONAL_CLUE_TYPES.contains(clueType == null ? "" : clueType);
+        boolean llmOnline = !SpeechPayloads.llmClients().isEmpty();
+        boolean conversational = llmOnline && (promptedById != null
+                || CONVERSATIONAL_CLUE_TYPES.contains(clueType == null ? "" : clueType));
         if (!conversational && priority.ordinal() >= Priority.P2_REACTIVE.ordinal()
                 && BotConfig.get().speechLlmForAmbient
                 && !SpeechPayloads.llmClients().isEmpty()

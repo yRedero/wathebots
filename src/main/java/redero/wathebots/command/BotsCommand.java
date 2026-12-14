@@ -10,6 +10,7 @@ import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.registry.Registries;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.command.ServerCommandSource;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
@@ -111,6 +112,7 @@ public final class BotsCommand {
                                                         .executes(BotsCommand::navProbe)))))
                         .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
                                 .executes(BotsCommand::navDump)))
+                .then(literal("hudtest").executes(BotsCommand::hudTestCmd))
                 .then(literal("reload").executes(BotsCommand::reload));
     }
 
@@ -390,6 +392,22 @@ public final class BotsCommand {
         context.getSource().sendFeedback(() -> Text.literal(
                 label + " from " + speaker.getName().getString() + ": \"" + text + "\""), false);
         return 1;
+    }
+
+    private static int hudTestCmd(CommandContext<ServerCommandSource> context) {
+        ServerPlayerEntity caller = context.getSource().getPlayer();
+        if (caller != null) {
+            boolean ok = redero.wathebots.net.SpeechPayloads.sendHudTest(caller);
+            context.getSource().sendFeedback(
+                    () -> Text.literal(ok ? "Triggered phrase HUD test." : "Client does not support phrase HUD test packet."),
+                    false);
+            return ok ? 1 : 0;
+        }
+        int sent = redero.wathebots.net.SpeechPayloads.broadcastHudTest(context.getSource().getServer());
+        context.getSource().sendFeedback(
+                () -> Text.literal("Triggered phrase HUD test on " + sent + " connected client(s)."),
+                false);
+        return sent;
     }
 
     private static int reload(CommandContext<ServerCommandSource> context) {

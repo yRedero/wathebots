@@ -231,15 +231,26 @@ public final class AsyncPathfinder {
                     continue;
                 }
 
-                // no corner cutting on diagonals (checked at source and destination level)
+                // Item 3.1/3.2: edge-midpoint AABB sweep mask + strict no-corner-cutting on diagonals
+                if ((dx != 0 || dz != 0) && !grid.canCrossHorizontal(p.getX(), p.getY(), p.getZ(), dx, dz)) {
+                    continue;
+                }
                 if (dx != 0 && dz != 0) {
-                    if (grid.flagsAt(p.getX() + dx, p.getY(), p.getZ()) == 0
-                            || grid.flagsAt(p.getX(), p.getY(), p.getZ() + dz) == 0) {
+                    byte c1 = grid.flagsAt(p.getX() + dx, p.getY(), p.getZ());
+                    byte c2 = grid.flagsAt(p.getX(), p.getY(), p.getZ() + dz);
+                    if ((c1 & TrainNavGrid.F_WALKABLE) == 0 || (c2 & TrainNavGrid.F_WALKABLE) == 0) {
                         continue;
                     }
-                    if (dy != 0 && (grid.flagsAt(nx, p.getY(), nz) == 0
-                            || grid.flagsAt(p.getX(), ny, p.getZ() + dz) == 0)) {
+                    if ((c1 & (TrainNavGrid.F_DOOR | TrainNavGrid.F_CORRIDOR)) != 0
+                            || (c2 & (TrainNavGrid.F_DOOR | TrainNavGrid.F_CORRIDOR)) != 0) {
                         continue;
+                    }
+                    if (dy != 0) {
+                        byte d1 = grid.flagsAt(p.getX() + dx, ny, p.getZ());
+                        byte d2 = grid.flagsAt(p.getX(), ny, p.getZ() + dz);
+                        if ((d1 & TrainNavGrid.F_WALKABLE) == 0 || (d2 & TrainNavGrid.F_WALKABLE) == 0) {
+                            continue;
+                        }
                     }
                 }
 

@@ -167,9 +167,17 @@ public final class SpeechNlu {
                 || lower.startsWith("hello") || lower.startsWith("yo ");
 
         if (cfg.debugClues) {
+            String targetLabel = resolved.primary() != null ? resolved.primary().getName().getString() : "\u2014";
+            Text nluDbg = Text.literal(String.format(Locale.ROOT,
+                    "[STT\u2192NLU] mode=%s target=%s listeners=%d",
+                    resolved.mode(), targetLabel, listeners.size()));
+            speaker.sendMessage(nluDbg, false);
             Text dbg = Text.literal("[stt:" + source + "] " + speaker.getName().getString() + ": \"" + transcript + "\"");
             for (ServerPlayerEntity op : speaker.getServer().getPlayerManager().getPlayerList()) {
-                if (op.hasPermissionLevel(2)) op.sendMessage(dbg, false);
+                if (op.hasPermissionLevel(2)) {
+                    op.sendMessage(dbg, false);
+                    if (!op.getUuid().equals(speaker.getUuid())) op.sendMessage(nluDbg, false);
+                }
             }
         }
         LOGGER.info("[wathebots] heard {} ({}): \"{}\" (listeners={} address={} mentions={}{})",
@@ -278,27 +286,67 @@ public final class SpeechNlu {
                     gaslightKiller, "gaslight", "GASLIGHT_DEFENSE",
                     speaker.getName().getString(),
                     "Deny accusation; act shocked" + (speakerLowMood ? " and point out they look sleep-deprived/hallucinating" : ""),
-                    transcript, speaker.getUuid(), maxRange, Priority.P1_CONVERSATIONAL, false);
+                    transcript, hasLlmClients() ? speaker.getUuid() : null, maxRange, Priority.P1_CONVERSATIONAL, false);
             handled.add(gaslightKiller.bot.getUuid());
         }
 
+        // ---- Item 7: PersuasionEngine ("shoot Boris!" / "Boris, shoot Clara!")
+        boolean persuasionHandled = false;
+        if (PersuasionEngine.isShootRequest(transcript)) {
+            ServerPlayerEntity shootTarget = PersuasionEngine.pickShootTarget(resolved, speaker);
+            if (shootTarget != null) {
+                BotController evalBot = pickPersuasionResponder(namedResponder, listeners, speaker, shootTarget);
+                if (evalBot != null && !handled.contains(evalBot.bot.getUuid())) {
+                    PersuasionEngine.ShootEvaluation eval =
+                            PersuasionEngine.evaluateShootRequest(evalBot, speaker, shootTarget, now);
+                    String targetName = shootTarget.getName().getString();
+                    LOGGER.info("[wathebots] persuasion: {} verdict={} score={} target={} ({})",
+                            evalBot.name, eval.verdict(),
+                            String.format(Locale.ROOT, "%.2f", eval.score()), targetName, eval.reasonHint());
+                    if (eval.verdict() == PersuasionEngine.ShootVerdict.AGREE_SHOOT) {
+                        evalBot.applyLlmShootOrder(shootTarget, now);
+                    }
+                    evalBot.steering.face(speaker.getEyePos());
+                    String clueKey = "PERSUASION_" + eval.verdict().name();
+                    String pTone = eval.verdict() == PersuasionEngine.ShootVerdict.AGREE_SHOOT
+                            || eval.verdict() == PersuasionEngine.ShootVerdict.REFUSE_SUSPECT_SPEAKER
+                            ? "alert" : "curious";
+                    String pDetail = String.format(Locale.ROOT,
+                            "Verdict=%s Target=%s Score=%.2f Reason=%s",
+                            eval.verdict(), targetName, eval.score(), eval.reasonHint());
+                    SpeechCoordinator.requestSpeech(
+                            evalBot, pTone, clueKey, targetName, pDetail, transcript, clueKey,
+                            hasLlmClients() ? speaker.getUuid() : null,
+                            maxRange, Priority.P1_CONVERSATIONAL, false);
+                    handled.add(evalBot.bot.getUuid());
+                    persuasionHandled = true;
+                }
+            }
+        }
+
         boolean skipAmbientReply = !resolved.mentioned().isEmpty() || resolved.mode() == NameResolver.Mode.GROUP;
-        if (namedResponder != null) {
+        if (!persuasionHandled && namedResponder != null) {
             speakToSpeaker(namedResponder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
             handled.add(namedResponder.bot.getUuid());
-        } else if (!reactionOnly && !skipAmbientReply) {
-            // AMBIENT with no names: keep the P5a behaviour (nearest 1–2 bots answer) so
-            // "hey" in chat still gets a reaction from whoever is standing closest.
+        } else if (!persuasionHandled && !reactionOnly && !skipAmbientReply && !listeners.isEmpty()) {
+            // Item 2.1: facing-aware AMBIENT promotion (<=9 blk in 55° cone, or question-like <=12 blk),
+            // keeping the P5a nearest 1–2 bot fallback as last resort.
             List<BotController> sorted = new ArrayList<>(listeners);
             sorted.sort(Comparator.comparingDouble((BotController b) -> b.bot.squaredDistanceTo(speaker)));
-            int maxResponders = !sorted.isEmpty() && sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
-                    ? Math.min(2, sorted.size()) : 1;
-            int sent = 0;
-            for (BotController responder : sorted) {
-                if (sent >= maxResponders) break;
-                speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
-                handled.add(responder.bot.getUuid());
-                sent++;
+            BotController promoted = pickFacingOrQuestionResponder(sorted, speaker, lower);
+            if (promoted != null) {
+                speakToSpeaker(promoted, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+                handled.add(promoted.bot.getUuid());
+            } else {
+                int maxResponders = sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
+                        ? Math.min(2, sorted.size()) : 1;
+                int sent = 0;
+                for (BotController responder : sorted) {
+                    if (sent >= maxResponders) break;
+                    speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+                    handled.add(responder.bot.getUuid());
+                    sent++;
+                }
             }
         }
 
@@ -345,22 +393,84 @@ public final class SpeechNlu {
                 speaker.getName().getString(), responder.memory.getTrust(speaker.getUuid()),
                 address, rosterSnippet(speaker));
         if ("whisper".equals(tone)) detail += " | whispered: lean in, answering quietly";
+        // Item 2.3: only dispatch to Lane-C LLM when at least one LLM worker is online;
+        // otherwise fall back cleanly to Lane-S PhraseBank without queueing into the void.
+        UUID llmPrompter = hasLlmClients() ? speaker.getUuid() : null;
+        String fallbackKey = greeting ? "GREETING_REPLY" : "CONVERSATION_SHRUG";
         SpeechCoordinator.requestSpeech(
                 responder, tone, "PLAYER_CONVERSATION",
                 speaker.getName().getString(),
                 detail,
                 transcript,
-                speaker.getUuid(),
+                fallbackKey,
+                llmPrompter,
                 maxRange,
                 Priority.P1_CONVERSATIONAL,
-                greeting); // Lane C — delayed, not dropped; offline fallback = greeting reply/shrug
+                greeting);
     }
 
-    /** GROUP election (A.2): closest + sociable, least-recently-heard as tie-breaker. */
+    /** Item 2.1: pick nearest bot within 9 blk in speaker's ~55° facing cone, or <=12 blk for question-like lines. */
+    private static BotController pickFacingOrQuestionResponder(
+            List<BotController> sortedByDist, ServerPlayerEntity speaker, String lower) {
+        Vec3d look = speaker.getRotationVec(1.0f);
+        Vec3d lookHoriz = new Vec3d(look.x, 0.0, look.z);
+        double lookLen = lookHoriz.length();
+        if (lookLen > 1e-4) {
+            lookHoriz = lookHoriz.multiply(1.0 / lookLen);
+            for (BotController b : sortedByDist) {
+                double dSq = b.bot.squaredDistanceTo(speaker);
+                if (dSq > 9.0 * 9.0) break;
+                Vec3d toBot = new Vec3d(b.bot.getX() - speaker.getX(), 0.0, b.bot.getZ() - speaker.getZ());
+                double len = toBot.length();
+                if (len < 0.25 || (toBot.x * lookHoriz.x + toBot.z * lookHoriz.z) / len >= 0.574) {
+                    return b;
+                }
+            }
+        }
+        boolean questionLike = lower.contains("?")
+                || lower.startsWith("who") || lower.startsWith("what") || lower.startsWith("where")
+                || lower.startsWith("when") || lower.startsWith("why") || lower.startsWith("how")
+                || lower.startsWith("anyone") || lower.startsWith("hello") || lower.startsWith("hey");
+        if (questionLike && !sortedByDist.isEmpty()
+                && sortedByDist.get(0).bot.squaredDistanceTo(speaker) <= 12.0 * 12.0) {
+            return sortedByDist.get(0);
+        }
+        return null;
+    }
+
+    /** Pick who evaluates a shoot request: addressed bot first, else nearest gun-holder, else nearest listener. */
+    private static BotController pickPersuasionResponder(
+            BotController namedResponder, List<BotController> listeners,
+            ServerPlayerEntity speaker, ServerPlayerEntity target) {
+        if (namedResponder != null && !namedResponder.bot.getUuid().equals(target.getUuid())) {
+            return namedResponder;
+        }
+        BotController bestGun = null;
+        double bestGunSq = Double.MAX_VALUE;
+        BotController bestAny = null;
+        double bestAnySq = Double.MAX_VALUE;
+        for (BotController b : listeners) {
+            if (b.bot.getUuid().equals(target.getUuid())) continue;
+            double dSq = b.bot.squaredDistanceTo(speaker);
+            if (dSq < bestAnySq) {
+                bestAnySq = dSq;
+                bestAny = b;
+            }
+            if (redero.wathebots.game.WatheActions.hasItem(
+                    b.bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))
+                    && dSq < bestGunSq) {
+                bestGunSq = dSq;
+                bestGun = b;
+            }
+        }
+        return bestGun != null ? bestGun : bestAny;
+    }
+
+    /** GROUP election (A.2): closest + mild socialness tie-breaker (weight 9.0, Item 2.2). */
     private static BotController electGroupResponder(List<BotController> listeners, ServerPlayerEntity speaker) {
         List<BotController> ranked = new ArrayList<>(listeners);
         ranked.sort(Comparator.comparingDouble((BotController b) ->
-                b.bot.squaredDistanceTo(speaker) - b.personality.socialness * 24.0));
+                b.bot.squaredDistanceTo(speaker) - b.personality.socialness * 9.0));
         if (ranked.isEmpty()) return null;
         List<BotController> top = ranked.size() > 3 ? ranked.subList(0, 3) : ranked;
         BotController elected = SpeechScheduler.leastRecentSpeaker(top);
@@ -545,6 +655,7 @@ public final class SpeechNlu {
         LAST_NAME_OVERHEARD.clear();
         LAST_TESTIMONY.clear();
         LAST_CHAT_HEARD.clear();
+        PersuasionEngine.clear();
         ADDR_DIRECT.set(0);
         ADDR_GROUP.set(0);
         ADDR_AMBIENT.set(0);

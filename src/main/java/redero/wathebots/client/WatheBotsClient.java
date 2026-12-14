@@ -1,6 +1,8 @@
 package redero.wathebots.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -22,14 +24,15 @@ import java.net.URI;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Optional client-side entrypoint for Wathe Bots (P4b full voice loop):
+ * Optional client-side entrypoint for Wathe Bots (P4b–P5B2 full voice loop):
  * <ul>
  *   <li>Hot-reloads {@code wathebots-client.json} on world join and auto-probes local Ollama
  *       every 10s so starting voice services mid-game works automatically with zero restart!</li>
  *   <li>Runs {@link ClientLlmWorker} off-thread when assigned an {@link SpeechPayloads.LlmJobPayload}.</li>
  *   <li>Plays finalized {@link SpeechPayloads.BotUtterancePayload} via 3D {@link SpatialAudioEngine}
- *       (Sound Physics Remastered compatible) and optional local subtitles.</li>
- *   <li>Captures Push-to-Talk microphone input via {@link ClientSttCapture} (defaults to {@code V} key).</li>
+ *       (Sound Physics Remastered compatible), optional chat subtitles, and {@link PhraseHudRenderer}.</li>
+ *   <li>Captures Push-to-Talk microphone input via {@link ClientSttCapture} (defaults to {@code V} key)
+ *       with live actionbar meter and phrase-by-phrase HUD above the hotbar.</li>
  * </ul>
  */
 public class WatheBotsClient implements ClientModInitializer {
@@ -44,8 +47,18 @@ public class WatheBotsClient implements ClientModInitializer {
     public void onInitializeClient() {
         ClientVoiceConfig.load();
         ClientVoiceConfig cfg = ClientVoiceConfig.get();
-        LOGGER.info("[wathebots-client] init (llm={} tts={} stt={})",
-                cfg.enableLlmWorker, cfg.enableTts, cfg.enableStt);
+        LOGGER.info("[wathebots-client] init (llm={} model={} tts={} stt={} phraseHud={})",
+                cfg.enableLlmWorker, cfg.llmModel, cfg.enableTts, cfg.enableStt, cfg.showPhraseHud);
+
+        // Item 8: phrase-by-phrase speech HUD above the hotbar.
+        // Client alias /wbhudtest avoids shadowing server-side /wathebots subcommands;
+        // server-side /wathebots hudtest also triggers this via HudTestPayload S2C!
+        PhraseHudRenderer.init();
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("wbhudtest").executes(ctx -> {
+                    PhraseHudRenderer.runHudTest();
+                    return 1;
+                })));
 
         pttKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.wathebots.stt_ptt",
@@ -56,6 +69,7 @@ public class WatheBotsClient implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             // Re-read wathebots-client.json on every join so edits work without restarting Minecraft!
             ClientVoiceConfig.load();
+            PhraseHudRenderer.clear();
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
             probeTicker = 0;
@@ -63,6 +77,7 @@ public class WatheBotsClient implements ClientModInitializer {
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            PhraseHudRenderer.clear();
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
         });
@@ -72,19 +87,16 @@ public class WatheBotsClient implements ClientModInitializer {
             ClientLlmWorker.submit(job);
         });
 
-        // 2. Server broadcasts finalized LLM utterance to nearby clients for 3D TTS + optional subtitles
+        // 2. Server broadcasts finalized LLM utterance to nearby clients for 3D TTS + optional subtitles/HUD
         ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.BotUtterancePayload.ID, (utterance, ctx) -> {
             ClientTtsPlayer.speak(ctx.client(), utterance);
-            if (!ClientVoiceConfig.get().showSubtitles) return;
             ctx.client().execute(() -> {
-                if (ctx.client().inGameHud == null) return;
-                Formatting toneColor = switch (utterance.tone() == null ? "" : utterance.tone()) {
-                    case "scream" -> Formatting.RED;
-                    case "accusation", "gaslight" -> Formatting.GOLD;
-                    case "alert" -> Formatting.YELLOW;
-                    case "curious" -> Formatting.AQUA;
-                    default -> Formatting.GRAY;
-                };
+                ClientVoiceConfig c = ClientVoiceConfig.get();
+                if (c.showPhraseHud && c.phraseHudShowBots) {
+                    PhraseHudRenderer.pushBotUtterance(utterance.speakerName(), utterance.text(), utterance.tone());
+                }
+                if (!c.showSubtitles || ctx.client().inGameHud == null) return;
+                Formatting toneColor = PhraseHudRenderer.colorForTone(utterance.tone());
                 MutableText text = Text.literal("[")
                         .formatted(Formatting.DARK_GRAY)
                         .append(Text.literal(utterance.speakerName()).formatted(toneColor))
@@ -100,9 +112,16 @@ public class WatheBotsClient implements ClientModInitializer {
             LOGGER.debug("[wathebots-client] roster: {}", roster.namesCsv());
         });
 
-        // 3. Per-client-tick: update 3D OpenAL positions, poll STT Push-to-Talk, and re-probe every 10s
+        // 3b. Item 8: /wathebots hudtest S2C trigger (works from client chat or RCON without shadowing /wathebots)
+        ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.HudTestPayload.ID, (payload, ctx) -> {
+            ctx.client().execute(PhraseHudRenderer::runHudTest);
+        });
+
+        // 4. Per-client-tick: 3D OpenAL positions, phrase HUD, STT PTT + live meter, and 10s capability re-probe
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SpatialAudioEngine.tick(client);
+            PhraseHudRenderer.tick(client);
+            ClientSttCapture.tickHud(client);
             if (pttKey != null) {
                 boolean down = pttKey.isPressed();
                 if (down && !wasPttDown) ClientSttCapture.startRecording();

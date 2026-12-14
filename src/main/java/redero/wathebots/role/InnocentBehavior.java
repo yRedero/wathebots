@@ -74,6 +74,28 @@ public class InnocentBehavior implements RoleBehavior {
             return;
         }
 
+        // 1a-ext (Item 6.3): back away from and report anyone suspected of climbing on the roof/exterior ledge
+        long nowTick = bot.getServerWorld().getTime();
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(bot) > 10.0 * 10.0) continue;
+            if (ctx.memory.suspicionConfidence(other.getUuid(), nowTick) >= 0.75f
+                    && redero.wathebots.bot.BotMemory.isInFieldOfView(bot, other.getEyePos())
+                    && bot.canSee(other)) {
+                var grid = redero.wathebots.nav.NavGridManager.get();
+                if (grid != null && grid.isSuspiciousExterior(other.getBlockPos())) {
+                    BotReportBus.reportSighting(
+                            ctx, other.getUuid(), other.getName().getString(),
+                            other.getName().getString() + " is up on the roof!",
+                            0.90f, false);
+                    Vec3d away = fleeTarget(bot.getServerWorld(), bot, other.getPos());
+                    ctx.steering.setTarget(away, false);
+                    ctx.steering.tick();
+                    return;
+                }
+            }
+        }
+
         // 1b. Notice and quietly report someone holding a killer-only contraband item (crowbar, lockpick, etc.)
         Optional<ServerPlayerEntity> contrabandHolder = ctx.memory.nearestVisibleKillerItemHolder(bot);
         if (contrabandHolder.isPresent() && contrabandHolder.get().distanceTo(bot) < fleeDist + 2.0) {

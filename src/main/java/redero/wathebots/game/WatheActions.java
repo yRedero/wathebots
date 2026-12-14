@@ -47,21 +47,91 @@ public final class WatheActions {
 
     private WatheActions() {}
 
-    /** Select the first empty hotbar slot (0..8), falling back to any non-weapon/non-key slot. */
-    public static int selectEmptyHand(ServerPlayerEntity bot) {
+    /** True if {@code stack} is a weapon, key, or killer/shop contraband item that should stay hidden. */
+    public static boolean isContraband(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return false;
+        return stack.isOf(WatheItems.KNIFE)
+                || stack.isIn(WatheItemTags.GUNS)
+                || stack.isOf(WatheItems.KEY)
+                || stack.isOf(WatheItems.CROWBAR)
+                || stack.isOf(WatheItems.LOCKPICK)
+                || stack.isOf(WatheItems.GRENADE)
+                || stack.isOf(WatheItems.POISON_VIAL)
+                || stack.isOf(WatheItems.SCORPION)
+                || stack.isOf(WatheItems.BODY_BAG)
+                || stack.isOf(WatheItems.FIRECRACKER);
+    }
+
+    /**
+     * Item 5.1: ensure the bot's hands are empty by selecting an empty hotbar slot,
+     * stowing offhand contraband/items, and moving hotbar contraband into main inventory (9..35)
+     * when the hotbar has no empty slots.
+     */
+    public static int enforceEmptyHand(ServerPlayerEntity bot, boolean isKiller) {
         PlayerInventory inv = bot.getInventory();
+
+        // 1. Clear offhand contraband (or any offhand item for killers) into main inventory 9..35
+        if (!inv.offHand.isEmpty()) {
+            ItemStack off = inv.offHand.get(0);
+            if (!off.isEmpty() && (isKiller || isContraband(off))) {
+                int dst = findEmptyMainSlot(inv);
+                if (dst >= 0) {
+                    inv.setStack(dst, off.copy());
+                    inv.offHand.set(0, ItemStack.EMPTY);
+                }
+            }
+        }
+
+        // 2. For killers, stow all killer contraband out of hotbar 0..8 into main inventory 9..35
+        if (isKiller) {
+            for (int slot = 0; slot < 9; slot++) {
+                ItemStack stack = inv.getStack(slot);
+                if (!stack.isEmpty() && isContraband(stack)) {
+                    int dst = findEmptyMainSlot(inv);
+                    if (dst >= 0) {
+                        inv.setStack(dst, stack.copy());
+                        inv.setStack(slot, ItemStack.EMPTY);
+                    }
+                }
+            }
+        }
+
+        // 3. Select first empty hotbar slot 0..8
         for (int slot = 0; slot < 9; slot++) {
             if (inv.getStack(slot).isEmpty()) {
                 inv.selectedSlot = slot;
                 return slot;
             }
         }
-        return selectHotbarSlot(bot, stack ->
-                !stack.isOf(WatheItems.KNIFE)
-                        && !stack.isIn(WatheItemTags.GUNS)
-                        && !stack.isOf(WatheItems.KEY)
-                        && !stack.isOf(WatheItems.CROWBAR)
-                        && !stack.isOf(WatheItems.LOCKPICK));
+
+        // 4. Hotbar full: stow any contraband from hotbar 0..8 into main inventory 9..35 and select that freed slot
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack stack = inv.getStack(slot);
+            if (!stack.isEmpty() && isContraband(stack)) {
+                int dst = findEmptyMainSlot(inv);
+                if (dst >= 0) {
+                    inv.setStack(dst, stack.copy());
+                    inv.setStack(slot, ItemStack.EMPTY);
+                    inv.selectedSlot = slot;
+                    return slot;
+                }
+            }
+        }
+
+        // 5. Fallback: select any non-contraband hotbar slot
+        return selectHotbarSlot(bot, stack -> !isContraband(stack));
+    }
+
+    private static int findEmptyMainSlot(PlayerInventory inv) {
+        for (int slot = 9; slot < 36; slot++) {
+            if (inv.getStack(slot).isEmpty()) return slot;
+        }
+        return -1;
+    }
+
+    /** Select the first empty hotbar slot (0..8), stowing contraband if needed. */
+    public static int selectEmptyHand(ServerPlayerEntity bot) {
+        return enforceEmptyHand(bot, false);
     }
 
     /** Select the first hotbar slot matching {@code predicate}, or -1 if absent. */
@@ -72,6 +142,43 @@ public final class WatheActions {
             if (!stack.isEmpty() && predicate.test(stack)) {
                 inv.selectedSlot = slot;
                 return slot;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Equip an item matching {@code predicate} from anywhere in the inventory: checks hotbar 0..8 first,
+     * then swaps from main inventory 9..35 into an empty (or non-contraband) hotbar slot.
+     */
+    public static int equipFromInventory(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
+        int hotbar = selectHotbarSlot(bot, predicate);
+        if (hotbar >= 0) return hotbar;
+        PlayerInventory inv = bot.getInventory();
+        for (int src = 9; src < 36; src++) {
+            ItemStack stack = inv.getStack(src);
+            if (!stack.isEmpty() && predicate.test(stack)) {
+                int targetSlot = -1;
+                for (int h = 0; h < 9; h++) {
+                    if (inv.getStack(h).isEmpty()) {
+                        targetSlot = h;
+                        break;
+                    }
+                }
+                if (targetSlot < 0) {
+                    for (int h = 0; h < 9; h++) {
+                        if (!isContraband(inv.getStack(h))) {
+                            targetSlot = h;
+                            break;
+                        }
+                    }
+                }
+                if (targetSlot < 0) targetSlot = 0;
+                ItemStack prev = inv.getStack(targetSlot);
+                inv.setStack(targetSlot, stack.copy());
+                inv.setStack(src, prev.copy());
+                inv.selectedSlot = targetSlot;
+                return targetSlot;
             }
         }
         return -1;
@@ -100,7 +207,7 @@ public final class WatheActions {
         }
         if (killer.distanceTo(target) > STAB_RANGE) return false;
         if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
-        if (selectHotbarSlot(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
+        if (equipFromInventory(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
 
         new KnifeStabPayload.Receiver().receive(
                 new KnifeStabPayload(target.getId()),
@@ -126,7 +233,7 @@ public final class WatheActions {
             return false;
         }
         if (shooter.distanceTo(target) >= GUN_RANGE) return false;
-        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+        if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
         ItemStack gun = shooter.getMainHandStack();
         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
 
@@ -149,7 +256,7 @@ public final class WatheActions {
      */
     public static boolean tryShootMiss(ServerPlayerEntity shooter, String intendedName) {
         if (!shooter.isAlive() || shooter.isSpectator()) return false;
-        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+        if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
         ItemStack gun = shooter.getMainHandStack();
         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
 
@@ -179,7 +286,7 @@ public final class WatheActions {
                 ? doorPos.down() : doorPos;
         if (!(world.getBlockEntity(lower) instanceof DoorBlockEntity doorBe)) return false;
         if (doorBe.isJammed() || doorBe.isBlasted()) return false;
-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
 
         doorBe.jam();
         killer.swingHand(Hand.MAIN_HAND);
@@ -197,7 +304,7 @@ public final class WatheActions {
     public static boolean tryUseFirecracker(ServerPlayerEntity killer) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
         if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
         var world = killer.getServerWorld();
         FirecrackerEntity fc = WatheEntities.FIRECRACKER.create(world);
         if (fc == null) return false;
@@ -219,7 +326,7 @@ public final class WatheActions {
         if (!killer.isAlive() || killer.isSpectator() || body == null || body.isRemoved()) return false;
         if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
         if (killer.squaredDistanceTo(body) > 3.2 * 3.2) return false;
-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
         var world = killer.getServerWorld();
         body.discard();
         world.playSound(null, body.getX(), body.getY() + 0.1f, body.getZ(),
@@ -248,7 +355,7 @@ public final class WatheActions {
             return false;
         }
         if (plate.getPoisoner() != null || plate.getStoredItems().isEmpty()) return false;
-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.POISON_VIAL)) < 0) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.POISON_VIAL)) < 0) return false;
 
         plate.setPoisoner(killer.getUuidAsString());
         if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
@@ -274,7 +381,7 @@ public final class WatheActions {
             return false;
         }
         if (bedBe.hasScorpion()) return false;
-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.SCORPION)) < 0) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.SCORPION)) < 0) return false;
 
         bedBe.setHasScorpion(true, killer.getUuid());
         if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
@@ -300,7 +407,12 @@ public final class WatheActions {
         if (bot.getItemCooldownManager().isCoolingDown(item)) return false;
         int before = shop.balance;
         shop.tryBuy(idx);
-        return shop.balance < before;
+        boolean bought = shop.balance < before;
+        if (bought) {
+            boolean isKiller = GameWorldComponent.KEY.get(bot.getWorld()).canUseKillerFeatures(bot);
+            enforceEmptyHand(bot, isKiller);
+        }
+        return bought;
     }
 
     /** Minimal {@link ServerPlayNetworking.Context} backed by a fake player. */

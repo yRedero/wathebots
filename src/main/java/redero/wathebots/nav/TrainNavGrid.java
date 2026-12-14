@@ -70,9 +70,17 @@ public final class TrainNavGrid {
     /** support block below the feet that counts as step-like (same auto-step limit) */
     private static final double STEP_SUPPORT_MAX_Y = 0.6;
 
+    /** 8 horizontal directions matching neighborMask bits 0..7 (N, NE, E, SE, S, SW, W, NW). */
+    private static final int[][] HORIZ_DIRS = {
+            {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}
+    };
+
     private final int minX, minY, minZ;
     private final int sx, sy, sz;
     private final byte[] cells;
+    /** 8-bit horizontal edge-midpoint passability mask per cell (built on server thread). */
+    private final byte[] neighborMasks;
+    private volatile boolean masksReady;
     private final boolean[] sampledCols; // sx*sz, raster over (x, z)
     /** Verified exterior route from vestibule door → outside bar → ladder → roof edge → gangway → center strip. */
     public record RoofRoute(
@@ -112,6 +120,7 @@ public final class TrainNavGrid {
         this.minX = minX; this.minY = minY; this.minZ = minZ;
         this.sx = sx; this.sy = sy; this.sz = sz;
         this.cells = cells;
+        this.neighborMasks = new byte[cells.length];
         this.sampledCols = sampledCols;
         this.createdTick = createdTick;
     }
@@ -175,6 +184,7 @@ public final class TrainNavGrid {
         buildNanos += System.nanoTime() - t0;
         boolean done = isComplete();
         if (done && components == null) {
+            computeNeighborMasks(world);
             computeComponents();
         }
         return done;
@@ -185,6 +195,142 @@ public final class TrainNavGrid {
      * as {@link AsyncPathfinder} (26-neighbor, {@code dy!=0} only via {@link #F_STEP}).
      * Runs once after the grid completes (< 1 ms for ~2k walkable cells).
      */
+    /**
+     * Build the 8-bit horizontal passability mask per walkable/door cell (Item 3.1):
+     * sweeps a 0.6x1.8 player AABB across each edge midpoint at both foot levels so thin
+     * walls, railings, and diagonal corners cannot be clipped through. Server thread only.
+     */
+    private void computeNeighborMasks(ServerWorld world) {
+        for (int idx = 0; idx < cells.length; idx++) {
+            byte srcFlags = cells[idx];
+            if ((srcFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+            BlockPos p = posOf(idx);
+            int x = p.getX(), y = p.getY(), z = p.getZ();
+            int mask = 0;
+            for (int bit = 0; bit < 8; bit++) {
+                int dx = HORIZ_DIRS[bit][0];
+                int dz = HORIZ_DIRS[bit][1];
+                boolean diag = (dx != 0 && dz != 0);
+                if (diag) {
+                    byte f1 = flagsAt(x + dx, y, z);
+                    byte f2 = flagsAt(x, y, z + dz);
+                    if ((f1 & F_WALKABLE) == 0 || (f2 & F_WALKABLE) == 0) continue;
+                    if ((f1 & (F_DOOR | F_CORRIDOR)) != 0 || (f2 & (F_DOOR | F_CORRIDOR)) != 0) continue;
+                }
+                boolean passable = false;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int nx = x + dx, ny = y + dy, nz = z + dz;
+                    if (!contains(nx, ny, nz)) continue;
+                    byte dstFlags = cells[index(nx, ny, nz)];
+                    if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+                    if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
+                    if (!diag && ((srcFlags & F_DOOR) != 0 || (dstFlags & F_DOOR) != 0)) {
+                        passable = true;
+                        break;
+                    }
+                    if (isEdgeMidpointClear(world, x, y, z, nx, ny, nz)) {
+                        passable = true;
+                        break;
+                    }
+                }
+                if (passable) mask |= (1 << bit);
+            }
+            neighborMasks[idx] = (byte) mask;
+        }
+        this.masksReady = true;
+    }
+
+    /** Sweep a 0.6x1.8 player AABB at the midpoint between (x,y,z) and (nx,ny,nz) at both foot levels. */
+    private static boolean isEdgeMidpointClear(ServerWorld world, int x, int y, int z, int nx, int ny, int nz) {
+        double mx = (x + nx) * 0.5 + 0.5;
+        double mz = (z + nz) * 0.5 + 0.5;
+        int minFootY = Math.min(y, ny);
+        int maxFootY = Math.max(y, ny);
+        for (int fy = minFootY; fy <= maxFootY; fy++) {
+            // Player hitbox (0.58 wide, 1.75 tall) raised 0.08 off floor so slabs/steps don't false-trigger
+            Box box = new Box(mx - 0.29, fy + 0.08, mz - 0.29, mx + 0.29, fy + 1.80, mz + 0.29);
+            int bx0 = (int) Math.floor(box.minX);
+            int bx1 = (int) Math.floor(box.maxX);
+            int by0 = (int) Math.floor(box.minY);
+            int by1 = (int) Math.floor(box.maxY);
+            int bz0 = (int) Math.floor(box.minZ);
+            int bz1 = (int) Math.floor(box.maxZ);
+            for (int bx = bx0; bx <= bx1; bx++) {
+                for (int by = by0; by <= by1; by++) {
+                    for (int bz = bz0; bz <= bz1; bz++) {
+                        BlockPos bp = new BlockPos(bx, by, bz);
+                        if (!world.isChunkLoaded(bp)) continue;
+                        BlockState st = world.getBlockState(bp);
+                        if (st.getBlock() instanceof DoorPartBlock) continue;
+                        VoxelShape shape = st.getCollisionShape(world, bp);
+                        if (shape.isEmpty()) continue;
+                        Box localBox = box.offset(-bx, -by, -bz);
+                        if (intersects(shape, localBox)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    public static int neighborBit(int dx, int dz) {
+        if (dx == 0 && dz == -1) return 0;
+        if (dx == 1 && dz == -1) return 1;
+        if (dx == 1 && dz == 0) return 2;
+        if (dx == 1 && dz == 1) return 3;
+        if (dx == 0 && dz == 1) return 4;
+        if (dx == -1 && dz == 1) return 5;
+        if (dx == -1 && dz == 0) return 6;
+        if (dx == -1 && dz == -1) return 7;
+        return -1;
+    }
+
+    /** 8-bit horizontal edge passability mask (N, NE, E, SE, S, SW, W, NW) at cell (x,y,z). */
+    public byte neighborMask(int x, int y, int z) {
+        if (!contains(x, y, z)) return 0;
+        return neighborMasks[index(x, y, z)];
+    }
+
+    /** True if horizontal crossing (dx, dz) from (x, y, z) passed the edge-midpoint AABB sweep. */
+    public boolean canCrossHorizontal(int x, int y, int z, int dx, int dz) {
+        if (!masksReady) return true;
+        int bit = neighborBit(dx, dz);
+        if (bit < 0) return true;
+        return (neighborMask(x, y, z) & (1 << bit)) != 0;
+    }
+
+    /** True when {@code pos} sits in the roof band (Item 6.1: F_ROOF or y >= minY + 8). */
+    public boolean isOnRoof(BlockPos pos) {
+        if (pos == null) return false;
+        return (flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_ROOF) != 0 || pos.getY() >= minY + 8;
+    }
+
+    /**
+     * True when {@code pos} is a suspicious killer exterior spot (roof or narrow exterior ledge/ladder),
+     * while explicitly excluding legitimate civilian flatcar/fresh-air cells ({@code outsideAnchors}).
+     */
+    public boolean isSuspiciousExterior(BlockPos pos) {
+        if (pos == null) return false;
+        if (isOnRoof(pos)) return true;
+        // Legit flatcar / open exterior walkway cells are F_WALKABLE (not F_ROOF) and sky-visible
+        if ((flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_WALKABLE) != 0
+                && outsideAnchors.contains(pos)) {
+            return false;
+        }
+        // Check if standing on/beside a roof-route exterior ladder/gold ledge (outside the jammed vestibule door)
+        for (BlockPos ladder : ladderBases) {
+            if (Math.abs(pos.getY() - ladder.getY()) <= 3
+                    && Math.abs(pos.getX() - ladder.getX()) <= 2
+                    && Math.abs(pos.getZ() - ladder.getZ()) <= 1) {
+                // Exclude interior vestibule cells (already F_WALKABLE inside the train)
+                if ((flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_WALKABLE) == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void computeComponents() {
         int[] comp = new int[cells.length];
         int nextId = 0;
@@ -211,11 +357,19 @@ public final class TrainNavGrid {
                             byte dstFlags = cells[nIdx];
                             if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
                             if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
+                            if (dx != 0 || dz != 0) {
+                                if (!canCrossHorizontal(p.getX(), p.getY(), p.getZ(), dx, dz)) continue;
+                            }
                             if (dx != 0 && dz != 0) {
-                                if (flagsAt(p.getX() + dx, p.getY(), p.getZ()) == 0
-                                        || flagsAt(p.getX(), p.getY(), p.getZ() + dz) == 0) continue;
-                                if (dy != 0 && (flagsAt(nx, p.getY(), nz) == 0
-                                        || flagsAt(p.getX(), ny, p.getZ() + dz) == 0)) continue;
+                                byte f1 = flagsAt(p.getX() + dx, p.getY(), p.getZ());
+                                byte f2 = flagsAt(p.getX(), p.getY(), p.getZ() + dz);
+                                if ((f1 & F_WALKABLE) == 0 || (f2 & F_WALKABLE) == 0) continue;
+                                if ((f1 & (F_DOOR | F_CORRIDOR)) != 0 || (f2 & (F_DOOR | F_CORRIDOR)) != 0) continue;
+                                if (dy != 0) {
+                                    byte d1 = flagsAt(p.getX() + dx, ny, p.getZ());
+                                    byte d2 = flagsAt(p.getX(), ny, p.getZ() + dz);
+                                    if ((d1 & F_WALKABLE) == 0 || (d2 & F_WALKABLE) == 0) continue;
+                                }
                             }
                             comp[nIdx] = nextId;
                             if (tail < queue.length) queue[tail++] = nIdx;

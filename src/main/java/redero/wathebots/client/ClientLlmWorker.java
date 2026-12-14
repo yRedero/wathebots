@@ -14,8 +14,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 /**
  * Off-thread distributed client LLM worker.
@@ -24,6 +26,7 @@ import java.util.concurrent.Executors;
 public final class ClientLlmWorker {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-llm");
     private static final Gson GSON = new Gson();
+    private static final Pattern THINK_BLOCK = Pattern.compile("(?is)<think>.*?</think>");
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
@@ -55,16 +58,25 @@ public final class ClientLlmWorker {
     private static String callOpenAiCompatible(ClientVoiceConfig cfg, LlmJobPayload job) throws Exception {
         String lang = (job.language() == null || job.language().isBlank()) ? "en" : job.language();
         boolean hasPlayerSpeech = job.heardPrompt() != null && !job.heardPrompt().isBlank();
+        boolean isPersuasion = job.clueType() != null && job.clueType().startsWith("PERSUASION_");
 
-        String actionRules = hasPlayerSpeech
-                ? "\nIf what they said warrants a physical action, append ONE tag at the VERY END of your reply:\n"
-                  + "- [ACTION:GOTO_CAR=bar] or dining, cabins, outside, front, back (if they report a dead body/clue in another car or ask you to check a car)\n"
-                  + "- [ACTION:FOLLOW] (if they ask you to follow/come with them and you trust them)\n"
-                  + "- [ACTION:SUSPECT=PlayerName] (if they accuse or report someone suspicious)\n"
-                  + "- [ACTION:VOUCH=PlayerName] (if they vouch for someone's innocence)\n"
-                  + "- [ACTION:BACK_AWAY] (if they threaten you or sound dangerous)\n"
-                  + "Omit the tag if just chatting."
-                : "";
+        String actionRules;
+        if (isPersuasion) {
+            // Item 7: server PersuasionEngine already made the deterministic verdict — LLM only voices it naturally!
+            actionRules = "\nIMPORTANT: Your decision is ALREADY decided by the game engine in 'Info:' below. "
+                    + "Phrase that exact decision and reason naturally in your own voice as ONE short spoken sentence. "
+                    + "Do NOT contradict the decision, do NOT reveal your secret role, and do NOT emit any [ACTION:...] tag.";
+        } else if (hasPlayerSpeech) {
+            actionRules = "\nIf what they said warrants a physical action, append ONE tag at the VERY END of your reply:\n"
+                    + "- [ACTION:GOTO_CAR=bar] or dining, cabins, outside, front, back (if they report a dead body/clue in another car or ask you to check a car)\n"
+                    + "- [ACTION:FOLLOW] (if they ask you to follow/come with them and you trust them)\n"
+                    + "- [ACTION:SUSPECT=PlayerName] (if they accuse or report someone suspicious)\n"
+                    + "- [ACTION:VOUCH=PlayerName] (if they vouch for someone's innocence)\n"
+                    + "- [ACTION:BACK_AWAY] (if they threaten you or sound dangerous)\n"
+                    + "Omit the tag if just chatting.";
+        } else {
+            actionRules = "";
+        }
 
         String systemPrompt =
                 "You are " + job.speakerName() + ", a real human player in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
@@ -81,7 +93,9 @@ public final class ClientLlmWorker {
         if (!job.recentClues().isBlank()) user.append("Your memory: ").append(job.recentClues()).append('\n');
         if (hasPlayerSpeech) {
             user.append(job.subject()).append(" just said to you: \"").append(job.heardPrompt()).append("\"\n");
-            user.append("Reply directly to them (plus optional [ACTION:...] at the end):");
+            user.append(isPersuasion
+                    ? "Reply directly to them voicing your exact decision above:"
+                    : "Reply directly to them (plus optional [ACTION:...] at the end):");
         } else {
             user.append("What do you say out loud right now?");
         }
@@ -100,13 +114,20 @@ public final class ClientLlmWorker {
         JsonObject body = new JsonObject();
         body.addProperty("model", cfg.llmModel);
         body.add("messages", messages);
-        body.addProperty("max_tokens", 64);
+        body.addProperty("max_tokens", 80);
         body.addProperty("temperature", 0.8);
         body.addProperty("stream", false);
+        if (cfg.llmKeepAlive != null && !cfg.llmKeepAlive.isBlank()) {
+            body.addProperty("keep_alive", cfg.llmKeepAlive);
+        }
+        // Qwen3 models default to emitting <think> reasoning tokens in Ollama unless think=false is set.
+        if (cfg.llmModel != null && cfg.llmModel.toLowerCase(Locale.ROOT).contains("qwen3")) {
+            body.addProperty("think", false);
+        }
 
         HttpRequest.Builder req = HttpRequest.newBuilder()
                 .uri(URI.create(cfg.llmEndpoint))
-                .timeout(Duration.ofMillis(3800))
+                .timeout(Duration.ofMillis(4500))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
         if (cfg.llmApiKey != null && !cfg.llmApiKey.isBlank()) {
@@ -122,6 +143,7 @@ public final class ClientLlmWorker {
         JsonArray choices = root.getAsJsonArray("choices");
         if (choices == null || choices.isEmpty()) return "";
         JsonObject msg = choices.get(0).getAsJsonObject().getAsJsonObject("message");
-        return msg != null && msg.has("content") ? msg.get("content").getAsString().trim() : "";
+        String content = msg != null && msg.has("content") ? msg.get("content").getAsString() : "";
+        return THINK_BLOCK.matcher(content).replaceAll("").trim();
     }
 }

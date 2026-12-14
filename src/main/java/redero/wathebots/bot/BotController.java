@@ -94,13 +94,22 @@ public class BotController {
     // Exterior roof-climb / ledge-ambush state machine
     private enum RoofPhase {
         NONE, APPROACH_INSIDE, OPEN_DOOR, STEP_OUTSIDE, SLIDE_TO_LADDER, CLIMB_LADDER,
-        STEP_ONTO_ROOF, STEP_TO_GANGWAY, STEP_TO_CENTER, AMBUSH_LEDGE
+        STEP_ONTO_ROOF, STEP_TO_GANGWAY, STEP_TO_CENTER, AMBUSH_LEDGE, AMBUSH_STRIKE
     }
     private RoofPhase roofPhase = RoofPhase.NONE;
     private TrainNavGrid.RoofRoute roofRoute;
     private boolean roofForceOpen;
     private boolean roofAmbushOnly;
     private int roofTimerTicks;
+    private UUID ambushTargetId;
+
+    // Item 5.2 / 5.4: explicit held-item window & contraband watchdog
+    private int allowHeldItemTicks;
+    private int contrabandHeldNoWindowTicks;
+    private int watchdogCooldownTicks;
+
+    // Item 6.2: per-target cooldown for SAW_OUTSIDE suspicion clues
+    private final Map<UUID, Long> outsideSpotCooldown = new HashMap<>();
 
     // LLM-driven social/investigation directives (from [ACTION:...] tags)
     private UUID llmFollowId;
@@ -145,6 +154,11 @@ public class BotController {
         };
         this.steering.setGaitAmplitude(gaitAmp);
         this.steering.setOnHallwayYield(this::onHallwayYield);
+        this.steering.setOnRequestRepath(() -> {
+            Vec3d t = steering.target();
+            if (t != null) moveTo(t, false);
+        });
+        this.steering.setOnEquipKey(() -> requestHoldItem(12));
         // Hash-seeded idle offsets so 8 bots never glance/small-talk on the same tick.
         this.nextIdleLookTick = this.random.nextInt(95);
         this.nextSocialTalkTick = 40 + this.random.nextInt(200);
@@ -174,6 +188,11 @@ public class BotController {
         this.roofPhase = RoofPhase.NONE;
         this.roofRoute = null;
         this.roofTimerTicks = 0;
+        this.ambushTargetId = null;
+        this.allowHeldItemTicks = 0;
+        this.contrabandHeldNoWindowTicks = 0;
+        this.watchdogCooldownTicks = 0;
+        this.outsideSpotCooldown.clear();
         this.llmFollowId = null;
         this.llmFollowTicks = 0;
         this.llmInvestigatePos = null;
@@ -187,7 +206,7 @@ public class BotController {
         this.tenseWithUuid = null;
         AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
-        redero.wathebots.game.WatheActions.selectEmptyHand(bot);
+        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
         // stagger first move so all bots don't bolt on the exact same tick
         this.pauseTicks = 20 + random.nextInt(60);
 
@@ -318,6 +337,7 @@ public class BotController {
         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
             memory.scan(bot, bot.getServerWorld().getTime());
         }
+        tickEmptyHandGuard();
         if (age >= nextLobbyLookTick) {
             float yaw = bot.getYaw() + (random.nextFloat() - 0.5f) * 75.0f;
             float pitch = (random.nextFloat() - 0.5f) * 16.0f;
@@ -329,9 +349,15 @@ public class BotController {
     }
 
     private void tickInGame() {
+        // Item 3.4: proactive wall-suffocation rescue (runs every tick, cheap grid check)
+        guardAgainstWallSuffocation();
+        // Item 5.2: per-tick empty-hand enforcement & watchdog
+        tickEmptyHandGuard();
+
         // Periodic LOS perception scan (staggered across bots)
         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
             memory.scan(bot, bot.getServerWorld().getTime());
+            checkOutsideSuspicion();
             updateIsolationAlert();
             checkOpenExteriorDoorCuriosity();
         }
@@ -558,6 +584,7 @@ public class BotController {
                 boolean wantDrink = activityGoal == ActivityGoal.DRINK;
                 if (consumeTicks > 0) {
                     consumeTicks--;
+                    requestHoldItem(4);
                     if (!bot.isUsingItem()) {
                         var act = bot.getMainHandStack().getUseAction();
                         if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
@@ -590,6 +617,7 @@ public class BotController {
                     NavTargets.interactBlock(bot, targetTaskPos);
                     var act = bot.getMainHandStack().getUseAction();
                     if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
+                        requestHoldItem(14);
                         bot.setCurrentHand(net.minecraft.util.Hand.MAIN_HAND);
                         consumeTicks = 50;
                         memory.addClue(wantDrink ? "DRINK" : "EAT", name, "x=" + bot.getBlockX(),
@@ -812,7 +840,12 @@ public class BotController {
     }
 
     public boolean isAmbushingLedge() {
-        return roofPhase == RoofPhase.AMBUSH_LEDGE;
+        return roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE;
+    }
+
+    public boolean isRoofAmbushActive() {
+        return roofPhase != RoofPhase.NONE
+                && (roofAmbushOnly || roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE);
     }
 
     public TrainNavGrid.RoofRoute activeRoofRoute() {
@@ -823,7 +856,9 @@ public class BotController {
         roofPhase = RoofPhase.NONE;
         roofRoute = null;
         roofTimerTicks = 0;
+        ambushTargetId = null;
         steering.holdStill();
+        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
     }
 
     private void tickRoofRoute() {
@@ -838,11 +873,15 @@ public class BotController {
             abortRoofRoute();
             return;
         }
-        // Global timeout (30s for climb, 45s for ambush)
-        int maxTicks = roofPhase == RoofPhase.AMBUSH_LEDGE ? 900 : 600;
+        // Item 4.2: clean 22s (440t) timeout for ambush phases, 30s (600t) for climbs
+        boolean wasAmbush = (roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE);
+        int maxTicks = wasAmbush ? 440 : 600;
         if (roofTimerTicks > maxTicks) {
             LOGGER.info("[wathebots] {} roof route timed out in phase {} at {}", name, roofPhase, bot.getPos());
             abortRoofRoute();
+            if (wasAmbush && behavior instanceof KillerBehavior kb) {
+                kb.onRoofAmbushFinished(this);
+            }
             return;
         }
 
@@ -890,6 +929,7 @@ public class BotController {
                         if (be instanceof dev.doctor4t.wathe.block_entity.DoorBlockEntity doorBe) {
                             if (redero.wathebots.game.WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
                                     && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) {
+                                requestHoldItem(14);
                                 redero.wathebots.game.WatheActions.tryCrowbarDoor(bot, roofRoute.doorPos());
                             } else if (roofForceOpen) {
                                 doorBe.toggle(false);
@@ -979,24 +1019,27 @@ public class BotController {
             case AMBUSH_LEDGE -> {
                 steering.holdStill();
                 steering.face(doorCenter);
-                // Tucked beside the doorway on the outside bar: ambush lone investigators,
-                // or escape straight up the ladder to the roof if a group arrives!
+                // Item 4.3: ambush lone investigators within 3.8 blk with LOS → AMBUSH_STRIKE,
+                // or escape straight up the ladder to the roof if 2+ players arrive!
                 if (role != null && role.canUseKiller()) {
                     var world = bot.getServerWorld();
-                    var killers = GameWorldComponent.KEY.get(world).getAllKillerTeamPlayers();
+                    GameWorldComponent game = GameWorldComponent.KEY.get(world);
+                    boolean ffa = game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.SECRET_MURDER
+                            || game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.LOOSE_ENDS;
+                    var killers = ffa ? java.util.Set.<UUID>of() : game.getAllKillerTeamPlayers();
                     int nearbyEnemies = 0;
                     ServerPlayerEntity loneTarget = null;
                     for (ServerPlayerEntity other : world.getPlayers()) {
                         if (other == bot || !other.isAlive() || other.isSpectator()) continue;
                         if (killers.contains(other.getUuid())) continue;
-                        double dSq = other.squaredDistanceTo(bot);
-                        if (dSq <= 4.5 * 4.5 && bot.canSee(other)) {
+                        double dDoorSq = other.squaredDistanceTo(doorCenter);
+                        double dBotSq = other.squaredDistanceTo(bot);
+                        if ((dBotSq <= 4.5 * 4.5 || dDoorSq <= 3.8 * 3.8) && bot.canSee(other)) {
                             nearbyEnemies++;
-                            if (dSq <= 3.2 * 3.2) loneTarget = other;
+                            if (dDoorSq <= 3.8 * 3.8 || dBotSq <= 3.8 * 3.8) loneTarget = other;
                         }
                     }
                     if (nearbyEnemies >= 2) {
-                        // Too many investigators — escape up the ladder to the roof!
                         roofAmbushOnly = false;
                         roofPhase = RoofPhase.CLIMB_LADDER;
                         roofTimerTicks = 0;
@@ -1004,11 +1047,46 @@ public class BotController {
                         return;
                     }
                     if (loneTarget != null) {
-                        if (redero.wathebots.game.WatheActions.tryStab(bot, loneTarget)
-                                || redero.wathebots.game.WatheActions.tryShoot(bot, loneTarget)) {
-                            abortRoofRoute();
-                            return;
+                        ambushTargetId = loneTarget.getUuid();
+                        requestHoldItem(24);
+                        redero.wathebots.game.WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
+                        roofPhase = RoofPhase.AMBUSH_STRIKE;
+                        roofTimerTicks = 0;
+                        LOGGER.info("[wathebots] {} ambush striking {} from ledge!", name, loneTarget.getName().getString());
+                        return;
+                    }
+                }
+            }
+            case AMBUSH_STRIKE -> {
+                ServerPlayerEntity target = ambushTargetId != null
+                        ? bot.getServer().getPlayerManager().getPlayer(ambushTargetId) : null;
+                if (target == null || !target.isAlive() || target.isSpectator()
+                        || target.squaredDistanceTo(bot) > 6.0 * 6.0) {
+                    redero.wathebots.game.WatheActions.enforceEmptyHand(bot, true);
+                    roofAmbushOnly = false;
+                    roofPhase = RoofPhase.CLIMB_LADDER;
+                    roofTimerTicks = 0;
+                    ambushTargetId = null;
+                    return;
+                }
+                requestHoldItem(12);
+                steering.face(target.getEyePos());
+                // Step inward past the ledge toward insideStand / target
+                Vec3d stepGoal = bot.squaredDistanceTo(target) > 2.4 * 2.4
+                        ? roofRoute.insideStand().toCenterPos()
+                        : target.getPos();
+                steering.walkPreciselyTo(stepGoal, 0.90f);
+                if (bot.distanceTo(target) <= 2.6 && bot.canSee(target)) {
+                    boolean struck = redero.wathebots.game.WatheActions.tryStab(bot, target)
+                            || redero.wathebots.game.WatheActions.tryShoot(bot, target);
+                    if (struck) {
+                        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, true);
+                        LOGGER.info("[wathebots] {} ambush strike succeeded on {} — escaping!", name, target.getName().getString());
+                        abortRoofRoute();
+                        if (behavior instanceof KillerBehavior kb) {
+                            kb.onRoofAmbushFinished(this);
                         }
+                        return;
                     }
                 }
             }
@@ -1313,7 +1391,13 @@ public class BotController {
             doorCuriosityCooldown -= SIGHT_SCAN_INTERVAL;
             return;
         }
-        if (role != null && role.canUseKiller()) return;
+        if (role != null && role.canUseKiller()) {
+            if (isRoofAmbushActive()) return;
+            if (behavior instanceof KillerBehavior kb
+                    && kb.activeStrategy() == KillerBehavior.KillerStrategy.STALK_ISOLATED) {
+                return;
+            }
+        }
         if (seated || roofPhase != RoofPhase.NONE) return;
         TrainNavGrid grid = NavGridManager.get();
         if (grid == null || !grid.isComplete()) return;
@@ -1469,6 +1553,176 @@ public class BotController {
             return true;
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------ Item 5: empty-hand hold windows & watchdog
+
+    /** Grant a short window (in ticks) during which the bot is permitted to hold an active weapon/item. */
+    public void requestHoldItem(int ticks) {
+        allowHeldItemTicks = Math.max(allowHeldItemTicks, ticks);
+    }
+
+    private void tickEmptyHandGuard() {
+        boolean isKiller = role != null && role.canUseKiller();
+        if (watchdogCooldownTicks > 0) watchdogCooldownTicks--;
+        if (allowHeldItemTicks > 0) {
+            allowHeldItemTicks--;
+            contrabandHeldNoWindowTicks = 0;
+            if (allowHeldItemTicks == 0 && consumeTicks == 0 && !bot.isUsingItem()) {
+                redero.wathebots.game.WatheActions.enforceEmptyHand(bot, isKiller);
+            }
+            return;
+        }
+        if (consumeTicks > 0 || bot.isUsingItem()) {
+            contrabandHeldNoWindowTicks = 0;
+            return;
+        }
+        var main = bot.getMainHandStack();
+        var off = bot.getOffHandStack();
+        boolean holdingBad = redero.wathebots.game.WatheActions.isContraband(main)
+                || redero.wathebots.game.WatheActions.isContraband(off)
+                || (isKiller && (!main.isEmpty() || !off.isEmpty()));
+        if (holdingBad) {
+            redero.wathebots.game.WatheActions.enforceEmptyHand(bot, isKiller);
+            // Re-check after enforce: if still holding contraband (e.g. totally full inventory), feed watchdog
+            var afterMain = bot.getMainHandStack();
+            var afterOff = bot.getOffHandStack();
+            if (redero.wathebots.game.WatheActions.isContraband(afterMain)
+                    || redero.wathebots.game.WatheActions.isContraband(afterOff)) {
+                contrabandHeldNoWindowTicks++;
+                if (BotConfig.get().debugClues && contrabandHeldNoWindowTicks > 200 && watchdogCooldownTicks == 0) {
+                    String heldName = !afterMain.isEmpty()
+                            ? afterMain.getItem().getName().getString()
+                            : afterOff.getItem().getName().getString();
+                    LOGGER.warn("[wathebots][watchdog] {} held {} for {}t without window",
+                            name, heldName, contrabandHeldNoWindowTicks);
+                    watchdogCooldownTicks = 2000;
+                }
+            } else {
+                contrabandHeldNoWindowTicks = 0;
+            }
+        } else {
+            contrabandHeldNoWindowTicks = 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ Item 3.4: proactive wall-suffocation rescue
+
+    /**
+     * Per-tick wall-suffocation guard: uses cheap grid lookup + {@code isInsideWall()} / wall-damage
+     * check to teleport a wall-pinned bot cleanly to {@code grid.nearestWalkable(pos, 4)} center.
+     */
+    private void guardAgainstWallSuffocation() {
+        if (roofPhase != RoofPhase.NONE) return; // roof state machine intentionally steps on narrow ledges
+        ServerWorld world = bot.getServerWorld();
+        BlockPos feetPos = bot.getBlockPos();
+        TrainNavGrid grid = NavGridManager.get();
+
+        boolean inWallDamage = bot.hurtTime > 0 && bot.getRecentDamageSource() != null
+                && "inWall".equals(bot.getRecentDamageSource().getName());
+        boolean trapped = inWallDamage || bot.isInsideWall();
+
+        // Cheap grid check when grounded: if feet cell is non-walkable in a completed grid, verify collision
+        if (!trapped && bot.isOnGround() && grid != null && grid.isComplete()
+                && grid.contains(feetPos.getX(), feetPos.getY(), feetPos.getZ())
+                && !grid.isWalkable(feetPos.getX(), feetPos.getY(), feetPos.getZ())) {
+            if (world.isChunkLoaded(feetPos)) {
+                VoxelShape feetShape = world.getBlockState(feetPos).getCollisionShape(world, feetPos);
+                VoxelShape headShape = world.getBlockState(feetPos.up()).getCollisionShape(world, feetPos.up());
+                if (!TrainNavGrid.fitsPlayerInCell(feetShape, headShape)
+                        && !(world.getBlockState(feetPos).getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock)) {
+                    trapped = true;
+                }
+            }
+        }
+        if (!trapped) return;
+
+        BlockPos safe = grid != null ? grid.nearestWalkable(feetPos, 4) : null;
+        Vec3d dest = safe != null
+                ? new Vec3d(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5)
+                : findBreathableSpot(world, lastSafePos != null ? lastSafePos : bot.getPos());
+        if (dest == null) return;
+
+        if (bot.hasVehicle()) bot.stopRiding();
+        bot.teleport(world, dest.x, dest.y, dest.z, bot.getYaw(), bot.getPitch());
+        bot.velocityModified = true;
+        steering.holdStill();
+        steering.clearWaypoints();
+        navGoal = null;
+        AsyncPathfinder.cancel(bot.getUuid());
+        lastSafePos = dest;
+        LOGGER.info("[wathebots] {} rescued from wall at {}", name, feetPos.toShortString());
+    }
+
+    // ------------------------------------------------------------------ Item 6.2: outside/roof suspicion scan
+
+    private void checkOutsideSuspicion() {
+        if (role != null && role.canUseKiller()) return;
+        TrainNavGrid grid = NavGridManager.get();
+        if (grid == null || !grid.isComplete()) return;
+        ServerWorld world = bot.getServerWorld();
+        long now = world.getTime();
+        for (ServerPlayerEntity other : world.getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(bot) > 22.0 * 22.0) continue;
+            BlockPos otherPos = other.getBlockPos();
+            if (!grid.isSuspiciousExterior(otherPos)) continue;
+            if (!BotMemory.isInFieldOfView(bot, other.getEyePos()) || !bot.canSee(other)) continue;
+
+            UUID otherId = other.getUuid();
+            Long prev = outsideSpotCooldown.get(otherId);
+            if (prev != null && now - prev < 600L) continue;
+            outsideSpotCooldown.put(otherId, now);
+
+            boolean onRoof = grid.isOnRoof(otherPos);
+            float conf = onRoof ? 0.90f : 0.78f;
+            String otherName = other.getName().getString();
+            memory.addClue("SAW_OUTSIDE", otherName,
+                    "seen on " + (onRoof ? "roof" : "ledge") + " at " + otherPos.toShortString(), now, conf);
+            memory.reportSuspicion(otherId, "saw_outside_train", conf, now + 20L * 60L);
+            memory.adjustTrust(otherId, -0.45f);
+            memory.penalizeCredibility(otherId, 0.45f);
+            LOGGER.info("[wathebots] {} logged SAW_OUTSIDE for {} ({}, conf={})",
+                    name, otherName, onRoof ? "roof" : "ledge", String.format(java.util.Locale.ROOT, "%.2f", conf));
+
+            BotReportBus.reportSighting(
+                    this, otherId, otherName,
+                    otherName + " was up on the " + (onRoof ? "roof!" : "exterior ledge!"),
+                    conf, false);
+        }
+    }
+
+    // ------------------------------------------------------------------ Item 7.3: sighting-only shoot order tracking
+
+    /**
+     * Called when {@link redero.wathebots.speech.PersuasionEngine} returns {@code AGREE_SHOOT}.
+     * Raises suspicion to 0.95 and investigates the target's <b>last-sighted position in memory only</b>
+     * (never reads live world coordinates).
+     */
+    public boolean applyLlmShootOrder(ServerPlayerEntity target, long now) {
+        if (target == null || !target.isAlive() || target.isSpectator()) return false;
+        UUID targetId = target.getUuid();
+        memory.reportSuspicion(targetId, "persuaded_shoot", 0.95f, now + 20L * 60L);
+        memory.addClue("PERSUADED_TARGET", target.getName().getString(), "agreed to pursue", now, 0.95f);
+
+        Optional<BotMemory.Sighting> last = memory.latestSighting(targetId);
+        if (last.isPresent()) {
+            BotMemory.Sighting s = last.get();
+            boolean stale = (now - s.tick()) > 20L * 30L;
+            if (bot.hasVehicle()) bot.stopRiding();
+            seated = false;
+            llmFollowId = null;
+            llmFollowTicks = 0;
+            llmInvestigatePos = s.pos();
+            llmInvestigateTicks = 20 * 30;
+            moveTo(s.pos(), !stale);
+            LOGGER.info("[wathebots] {} pursuing {} at last-sighted pos {} (age={}s)",
+                    name, target.getName().getString(), BlockPos.ofFloored(s.pos()).toShortString(),
+                    (now - s.tick()) / 20L);
+            return true;
+        }
+        // Never sighted: patrol toward a social hub while keeping 0.95 suspicion active
+        return applyLlmGotoLandmark("bar");
     }
 
     public int age() {

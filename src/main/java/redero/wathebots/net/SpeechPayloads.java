@@ -200,10 +200,25 @@ public final class SpeechPayloads {
         }
     }
 
+    /** S2C trigger for deterministic {@code /wathebots hudtest} phrase-HUD preview (Item 8). */
+    public record HudTestPayload() implements CustomPayload {
+        public static final Id<HudTestPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "hud_test"));
+
+        public static final PacketCodec<RegistryByteBuf, HudTestPayload> CODEC =
+                PacketCodec.unit(new HudTestPayload());
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
     public static void init() {
         PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
         PayloadTypeRegistry.playS2C().register(SpeechRosterPayload.ID, SpeechRosterPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(HudTestPayload.ID, HudTestPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechResultPayload.ID, SpeechResultPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(PlayerSpeechPayload.ID, PlayerSpeechPayload.CODEC);
@@ -279,6 +294,23 @@ public final class SpeechPayloads {
                 ServerPlayNetworking.send(p, payload);
             }
         }
+    }
+
+    public static boolean sendHudTest(ServerPlayerEntity target) {
+        if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, HudTestPayload.ID)) {
+            return false;
+        }
+        ServerPlayNetworking.send(target, new HudTestPayload());
+        return true;
+    }
+
+    public static int broadcastHudTest(MinecraftServer server) {
+        if (server == null) return 0;
+        int sent = 0;
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            if (sendHudTest(p)) sent++;
+        }
+        return sent;
     }
 
     public static void clearPlayer(UUID playerId) {

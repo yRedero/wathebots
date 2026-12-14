@@ -40,7 +40,9 @@ public class VigilanteBehavior implements RoleBehavior {
         if (hasGun && shotCooldownTicks == 0) {
             ServerPlayerEntity suspect = findVisibleSuspect(ctx);
             if (suspect != null) {
-                WatheActions.selectHotbarSlot(bot, s -> s.isIn(WatheItemTags.GUNS));
+                // Item 5.2: explicit 10t hold window while aiming/firing the revolver
+                ctx.requestHoldItem(10);
+                WatheActions.equipFromInventory(bot, s -> s.isIn(WatheItemTags.GUNS));
                 ctx.steering.stop();
                 ctx.steering.face(suspect.getEyePos());
                 if (aimTicks <= 0) {
@@ -68,9 +70,9 @@ public class VigilanteBehavior implements RoleBehavior {
         }
 
         aimTicks = 0;
-        // Keep revolver holstered when not actively aiming at a suspect
+        // Keep revolver holstered when not actively aiming at a suspect (Item 5)
         if (bot.getMainHandStack().isIn(WatheItemTags.GUNS)) {
-            WatheActions.selectEmptyHand(bot);
+            WatheActions.enforceEmptyHand(bot, false);
         }
         fallback.tick(ctx);
     }
@@ -87,9 +89,13 @@ public class VigilanteBehavior implements RoleBehavior {
         ServerPlayerEntity best = null;
         double bestDistSq = SHOOT_RANGE * SHOOT_RANGE;
 
+        var grid = redero.wathebots.nav.NavGridManager.get();
         for (ServerPlayerEntity other : world.getPlayers()) {
             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
-            if (ctx.memory.suspicionConfidence(other.getUuid(), now) < minConfidence) continue;
+            float conf = ctx.memory.suspicionConfidence(other.getUuid(), now);
+            boolean suspiciousRoof = grid != null && grid.isSuspiciousExterior(other.getBlockPos())
+                    && (ctx.personality.aggression >= 0.50f || conf >= 0.90f);
+            if (conf < minConfidence && !suspiciousRoof) continue;
             double dSq = other.squaredDistanceTo(bot);
             if (dSq < bestDistSq && bot.canSee(other)) {
                 bestDistSq = dSq;

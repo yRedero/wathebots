@@ -91,6 +91,17 @@ public class BotRegistry {
         return byUuid.get(id);
     }
 
+    /** Item 6.1 / 4.1: count living bots currently executing or holding a roof/ledge ambush. */
+    public int countActiveRoofAmbushers() {
+        int count = 0;
+        for (BotController c : bots.values()) {
+            if (c.isAlive() && (c.isAmbushingLedge() || c.isRoofAmbushActive())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     // ---------------------------------------------------------------- spawning
 
     /** where to put a newly spawned bot */
@@ -360,6 +371,7 @@ public class BotRegistry {
                 bots.put(name, controller);
                 byUuid.put(fake.getUuid(), controller);
                 LOGGER.info("[wathebots] bot '{}' is online (uuid {})", name, fake.getUuid());
+                redero.wathebots.net.SpeechPayloads.broadcastRoster(server);
                 it.remove();
             } else if (age > SPAWN_TIMEOUT_TICKS) {
                 LOGGER.warn("[wathebots] spawn of '{}' timed out", name);

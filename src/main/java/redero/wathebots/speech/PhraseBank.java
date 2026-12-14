@@ -101,6 +101,38 @@ public final class PhraseBank {
                 new Entry("This car creaks like it's confessing something.", 2),
                 new Entry("You've got a look about you. Haven't decided which yet.", 2));
 
+        // ---------------------------------------------------------------- persuasion & outside clues (P5B2)
+
+        put("PERSUASION_AGREE_SHOOT",
+                new Entry("Alright, I've seen enough. I'm going after {subject}.", 3, null, "alert"),
+                new Entry("Fine — {subject} has been acting off anyway. Stand back.", 2, null, "alert"),
+                new Entry("You're right. I'll handle {subject} myself.", 2, null, "alert"));
+
+        put("PERSUASION_HESITATE_NEED_PROOF",
+                new Entry("Slow down — I need real proof before I pull the trigger on {subject}.", 3, null, "curious"),
+                new Entry("Hold on, why {subject}? Tell me what you actually saw.", 2, null, "curious"),
+                new Entry("I'm not shooting {subject} on a hunch. Keep watching them.", 2, null, "curious"));
+
+        put("PERSUASION_REFUSE_TRUST_TARGET",
+                new Entry("No way — {subject} has been clean every time I saw them.", 3, null, "casual"),
+                new Entry("Forget it, I trust {subject}. Pick another suspect.", 2, null, "casual"),
+                new Entry("I'm not shooting {subject}, they've been fine all round.", 2, null, "casual"));
+
+        put("PERSUASION_REFUSE_SUSPECT_SPEAKER",
+                new Entry("I don't trust you enough to take orders right now.", 3, null, "alert"),
+                new Entry("Nice try — I'm watching you more than {subject}.", 2, null, "alert"),
+                new Entry("Back off. Why are you so eager for me to shoot {subject}?", 2, null, "alert"));
+
+        put("PERSUASION_NO_GUN",
+                new Entry("With what? I don't have a gun on me.", 3, null, "casual"),
+                new Entry("I'm unarmed — find the vigilante if you think it's {subject}.", 2, null, "casual"),
+                new Entry("Can't help you there, I'm not carrying anything.", 2, null, "casual"));
+
+        put("SAW_OUTSIDE",
+                new Entry("Hold on — {subject} was up on the roof!", 3, null, "accusation"),
+                new Entry("Why is {subject} climbing outside the train?!", 3, null, "accusation"),
+                new Entry("I just saw {subject} out on the exterior ledge!", 2, null, "alert"));
+
         // ---------------------------------------------------------------- heard sounds (P2 reactions)
 
         put("HEARD_SOUND_LOUD",

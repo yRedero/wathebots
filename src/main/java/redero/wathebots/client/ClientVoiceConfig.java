@@ -23,8 +23,10 @@ public class ClientVoiceConfig {
     // --- Distributed LLM Worker (enabled by default; auto-checked for reachability!) ---
     public boolean enableLlmWorker = true;
     public String llmEndpoint = "http://localhost:11434/v1/chat/completions";
-    public String llmModel = "gemma3:4b";
+    public String llmModel = "qwen3:8b";
     public String llmApiKey = "";
+    /** Ollama keep_alive sent in every worker request to avoid mid-round cold unloads. */
+    public String llmKeepAlive = "15m";
 
     // --- Local 3D TTS (optional, per-client) ---
     public boolean enableTts = true;
@@ -49,9 +51,24 @@ public class ClientVoiceConfig {
     public boolean sttUseVoiceChat = true;
     /** Held with PTT to mark the capture as a whisper ({@code isWhisper=true}); "shift" or "none". */
     public String sttWhisperModifier = "shift";
+    /** Show live PTT mic meter, explicit error states, and recognized transcript feedback. */
+    public boolean showSttFeedback = true;
+    /** Echo recognized STT transcript to local chat as {@code [STT] <text>} (when showSttFeedback is true). */
+    public boolean sttChatEcho = true;
+    /** Auto-mark quiet mics (< 0.035 RMS) as whisper; OFF by default (Shift+PTT only). */
+    public boolean sttAutoWhisperByRms = false;
+    /** Optional case-insensitive substring match against AudioSystem mixer names; "" = system default. */
+    public String sttMicDevice = "";
 
     // --- UI ---
+    /** Show bot utterances in the chat HUD. */
     public boolean showSubtitles = true;
+    /** Phrase-by-phrase speech HUD rendered just above the hotbar (TimeRenderer band). */
+    public boolean showPhraseHud = true;
+    /** Include nearby bot utterances in the phrase HUD (default false = player's own STT transcript only). */
+    public boolean phraseHudShowBots = false;
+    /** Max stacked lines in the phrase HUD (default 3; set to 1 for single-line replacement). */
+    public int phraseHudMaxLines = 3;
 
     public static ClientVoiceConfig get() {
         if (instance == null) load();
@@ -72,6 +89,9 @@ public class ClientVoiceConfig {
         } else {
             cfg = new ClientVoiceConfig();
         }
+        if (cfg.phraseHudMaxLines < 1) cfg.phraseHudMaxLines = 1;
+        if (cfg.llmKeepAlive == null) cfg.llmKeepAlive = "15m";
+        if (cfg.sttMicDevice == null) cfg.sttMicDevice = "";
         instance = cfg;
         save();
     }

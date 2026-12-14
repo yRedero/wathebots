@@ -68,6 +68,8 @@ public class Steering {
     private float yieldStrafe;
     private int hallwayPhraseCooldown;
     private Runnable onHallwayYield;
+    private Runnable onRequestRepath;
+    private Runnable onEquipKey;
     private int peaceSignTicks;
     private int headNodTicks;
     private int headShakeTicks;
@@ -160,6 +162,14 @@ public class Steering {
 
     public void setOnHallwayYield(Runnable callback) {
         this.onHallwayYield = callback;
+    }
+
+    public void setOnRequestRepath(Runnable callback) {
+        this.onRequestRepath = callback;
+    }
+
+    public void setOnEquipKey(Runnable callback) {
+        this.onEquipKey = callback;
     }
 
     /** Set a smooth idle look angle (interpolated gradually each tick). */
@@ -543,9 +553,25 @@ public class Steering {
                     actionPack.setStrafing(slide);
                     backoffStrafe = slide;
                 } else {
-                    backoffTicks = BACKOFF_DURATION_TICKS;
-                    backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
-                    actionPack.setSprinting(false);
+                    // Item 3.3: nav-clamped stuck recovery — snap to nearest walkable cell center and repath
+                    var grid = redero.wathebots.nav.NavGridManager.get();
+                    BlockPos safe = grid != null ? grid.nearestWalkable(bot.getBlockPos(), 4) : null;
+                    if (safe != null) {
+                        bot.teleport(bot.getServerWorld(),
+                                safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5,
+                                bot.getYaw(), bot.getPitch());
+                        bot.velocityModified = true;
+                        clearWaypoints();
+                        stuckStrikes = 0;
+                        actionPack.setSprinting(false);
+                        redero.wathebots.WatheBots.LOGGER.info(
+                                "[wathebots] {} stuck snap+repath to {}", bot.getName().getString(), safe.toShortString());
+                        if (onRequestRepath != null) onRequestRepath.run();
+                    } else {
+                        backoffTicks = BACKOFF_DURATION_TICKS;
+                        backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
+                        actionPack.setSprinting(false);
+                    }
                 }
             } else {
                 stuckStrikes = 0;
@@ -678,13 +704,21 @@ public class Steering {
         String keyName = doorBe.getKeyName();
         if (keyName == null || keyName.isEmpty()) return true;
 
-        int keySlot = WatheActions.selectHotbarSlot(bot, stack -> {
+        int keySlot = WatheActions.equipFromInventory(bot, stack -> {
             if (!stack.isOf(WatheItems.KEY)) return false;
             LoreComponent lore = stack.get(DataComponentTypes.LORE);
             return lore != null && !lore.lines().isEmpty()
                     && lore.lines().getFirst().getString().equals(keyName);
         });
-        if (keySlot >= 0) return true;
-        return WatheActions.selectHotbarSlot(bot, stack -> stack.isOf(WatheItems.LOCKPICK)) >= 0;
+        if (keySlot >= 0) {
+            if (onEquipKey != null) onEquipKey.run();
+            return true;
+        }
+        int pickSlot = WatheActions.equipFromInventory(bot, stack -> stack.isOf(WatheItems.LOCKPICK));
+        if (pickSlot >= 0) {
+            if (onEquipKey != null) onEquipKey.run();
+            return true;
+        }
+        return false;
     }
 }
