@@ -281,6 +281,7 @@ public class BotMemory {
     public static boolean isKillerItem(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return false;
         return stack.isOf(WatheItems.KNIFE)
+                || stack.isOf(WatheItems.BAT)
                 || stack.isOf(WatheItems.LOCKPICK)
                 || stack.isOf(WatheItems.CROWBAR)
                 || stack.isOf(WatheItems.GRENADE)
@@ -290,13 +291,16 @@ public class BotMemory {
                 || stack.isOf(WatheItems.FIRECRACKER);
     }
 
-    /** Return the nearest currently-visible (on-screen + LOS) player holding a knife. */
+    /** Return the nearest currently-visible (on-screen + LOS) player holding a knife or rampaging in Psycho Mode. */
     public Optional<ServerPlayerEntity> nearestVisibleKnifeHolder(ServerPlayerEntity observer) {
         ServerPlayerEntity best = null;
         double bestDistSq = Double.MAX_VALUE;
         for (ServerPlayerEntity other : observer.getServerWorld().getPlayers()) {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
-            if (!other.getMainHandStack().isOf(WatheItems.KNIFE)) continue;
+            boolean armedThreat = other.getMainHandStack().isOf(WatheItems.KNIFE)
+                    || other.getMainHandStack().isOf(WatheItems.BAT)
+                    || redero.wathebots.game.WatheActions.isPsychoActive(other);
+            if (!armedThreat) continue;
             double dSq = other.squaredDistanceTo(observer);
             if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
                     && isInFieldOfView(observer, other.getEyePos())
@@ -345,8 +349,10 @@ public class BotMemory {
             visibleNow.add(other);
 
             ItemStack main = other.getMainHandStack();
+            boolean psycho = main.isOf(WatheItems.BAT)
+                    || redero.wathebots.game.WatheActions.isPsychoActive(other);
             boolean knife = main.isOf(WatheItems.KNIFE);
-            boolean otherKillerItem = !knife && isKillerItem(main);
+            boolean otherKillerItem = !knife && !psycho && isKillerItem(main);
             boolean gun = main.isIn(WatheItemTags.GUNS);
 
             // Item psychosis at low mood: brief false knife glimpse (~1.5% per scan)
@@ -366,7 +372,13 @@ public class BotMemory {
                 knownVigilanteTick = now;
                 adjustTrust(other.getUuid(), 0.20f);
             }
-            if (knife) {
+            if (psycho) {
+                reportSuspicion(other.getUuid(), "saw_psycho", 1.0f, now + SUSPECT_TTL_TICKS);
+                addClue("SAW_PSYCHO", other.getName().getString(), "psycho rampage", now, 1.0f);
+                penalizeCredibility(other.getUuid(), 0.85f);
+                adjustTrust(other.getUuid(), -0.80f);
+                cleanSightings.remove(other.getUuid());
+            } else if (knife) {
                 reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
                 addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.7f);

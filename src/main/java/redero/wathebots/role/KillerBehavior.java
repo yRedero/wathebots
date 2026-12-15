@@ -152,14 +152,45 @@ public class KillerBehavior implements RoleBehavior {
             rotateStrategy(ctx, false);
         }
 
-        // Periodic killer economy & item decision making (guided by active strategy)
-        if (--rebuyCheckTicks <= 0) {
-            rebuyCheckTicks = 60;
-            considerShopPurchases(ctx);
+        // Active Psycho Mode rampage: keep bat equipped, sprint at nearest target, ignore witnesses!
+        if (WatheActions.isPsychoActive(bot)) {
+            holsterDelayTicks = 0;
+            cooldownWalkAwayTicks = 0;
+            ctx.requestHoldItem(20);
+            WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.BAT));
+            ServerPlayerEntity psychoTarget = resolvePsychoTarget(ctx);
+            if (psychoTarget == null) {
+                ctx.tickWander(true);
+                return;
+            }
+            double pDist = bot.distanceTo(psychoTarget);
+            if (pDist <= 3.1 && bot.canSee(psychoTarget)) {
+                ctx.steering.face(psychoTarget.getEyePos());
+                WatheActions.tryBatHit(bot, psychoTarget);
+            }
+            if (!ctx.steering.hasTarget() || ctx.steering.target().squaredDistanceTo(psychoTarget.getPos()) > 4.0) {
+                ctx.moveTo(psychoTarget.getPos(), true);
+            }
+            ctx.steering.tick();
+            return;
         }
 
         boolean knifeReady = WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))
                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE);
+
+        boolean blackout = false;
+        boolean lateRound = false;
+        try {
+            blackout = WorldBlackoutComponent.KEY.get(bot.getWorld()).isBlackoutActive();
+            int remaining = GameTimeComponent.KEY.get(bot.getWorld()).getTime();
+            lateRound = remaining > 0 && remaining < 20 * 120; // under 2 minutes left
+        } catch (Exception ignored) {}
+
+        // Periodic killer economy & item decision making (guided by active strategy & tactical context)
+        if (--rebuyCheckTicks <= 0) {
+            rebuyCheckTicks = 60;
+            considerShopPurchases(ctx, blackout, lateRound, knifeReady);
+        }
 
         if (holsterDelayTicks > 0) {
             holsterDelayTicks--;
@@ -170,14 +201,6 @@ public class KillerBehavior implements RoleBehavior {
             ctx.tickWander(false);
             return;
         }
-
-        boolean blackout = false;
-        boolean lateRound = false;
-        try {
-            blackout = WorldBlackoutComponent.KEY.get(bot.getWorld()).isBlackoutActive();
-            int remaining = GameTimeComponent.KEY.get(bot.getWorld()).getTime();
-            lateRound = remaining > 0 && remaining < 20 * 120; // under 2 minutes left
-        } catch (Exception ignored) {}
 
         // Capitalize immediately when ANY killer activates a blackout!
         if (blackout && cooldownWalkAwayTicks > 20) {
@@ -426,8 +449,65 @@ public class KillerBehavior implements RoleBehavior {
         ctx.steering.tick();
     }
 
+    /**
+     * Tactical gate for {@link WatheItems#BLACKOUT} (instant server-wide trigger on buy):
+     * never fire blackout while one is already active, while on the roof/cooling down, or
+     * when alone in an empty car — only trigger when a knife-ready killer has nearby targets
+     * blocked by witnesses/crowds (or late-round pressure).
+     */
+    private boolean shouldTriggerBlackout(BotController ctx, boolean blackout, boolean lateRound, boolean knifeReady) {
+        ServerPlayerEntity bot = ctx.bot;
+        if (blackout || WatheActions.isPsychoActive(bot) || !knifeReady) return false;
+        if (bot.getY() >= 125.0 || ctx.isClimbingRoof() || cooldownWalkAwayTicks > 30) return false;
+        double range = lateRound ? 18.0 : 15.0;
+        double rangeSq = range * range;
+        int nearbyTargets = 0;
+        boolean witnessBlocked = false;
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (teammates.contains(other.getUuid())) continue;
+            if (other.squaredDistanceTo(bot) <= rangeSq) {
+                nearbyTargets++;
+                if (!findWitnesses(bot, other).isEmpty()) {
+                    witnessBlocked = true;
+                }
+            }
+        }
+        if (nearbyTargets == 0) return false;
+        return witnessBlocked || nearbyTargets >= 2 || lateRound;
+    }
+
+    private int countNearbyTargets(BotController ctx, double range) {
+        ServerPlayerEntity bot = ctx.bot;
+        double rSq = range * range;
+        int count = 0;
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (teammates.contains(other.getUuid())) continue;
+            if (other.squaredDistanceTo(bot) <= rSq) count++;
+        }
+        return count;
+    }
+
+    private ServerPlayerEntity resolvePsychoTarget(BotController ctx) {
+        ServerPlayerEntity bot = ctx.bot;
+        ServerPlayerEntity best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (ServerPlayerEntity candidate : bot.getServerWorld().getPlayers()) {
+            if (candidate == bot || !candidate.isAlive() || candidate.isSpectator()) continue;
+            if (teammates.contains(candidate.getUuid())) continue;
+            double dist = candidate.distanceTo(bot);
+            double score = dist - (bot.canSee(candidate) ? 6.0 : 0.0);
+            if (score < bestScore) {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
     /** Strategy-guided shop purchases; {@link WatheActions#tryBuy} automatically stows bought items out of hand. */
-    private void considerShopPurchases(BotController ctx) {
+    private void considerShopPurchases(BotController ctx, boolean blackout, boolean lateRound, boolean knifeReady) {
         ServerPlayerEntity bot = ctx.bot;
         int balance = PlayerShopComponent.KEY.get(bot).balance;
         if (balance < 10) return;
@@ -447,7 +527,7 @@ public class KillerBehavior implements RoleBehavior {
                 }
             }
             case BLACKOUT_STRIKER -> {
-                if (balance >= 200 && cooldownWalkAwayTicks <= 60) {
+                if (balance >= 200 && shouldTriggerBlackout(ctx, blackout, lateRound, knifeReady)) {
                     WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
                     return;
                 }
@@ -485,11 +565,20 @@ public class KillerBehavior implements RoleBehavior {
             WatheActions.tryBuy(bot, WatheItems.BODY_BAG);
             return;
         }
-        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.30f) {
-            WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE);
-            return;
+        // Psycho Mode (300): trigger when inside the train with nearby targets (or late-round push)
+        if (balance >= 300
+                && !WatheActions.isPsychoActive(bot)
+                && bot.getY() < 125.0 && !ctx.isClimbingRoof()
+                && (ctx.personality.crazy > 0.50f || lateRound)
+                && (countNearbyTargets(ctx, 18.0) >= 2 || (lateRound && countNearbyTargets(ctx, 22.0) >= 1))
+                && ctx.random.nextFloat() < (lateRound ? 0.55f : 0.35f)) {
+            if (WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE)) {
+                LOGGER.info("[wathebots] {} activated PSYCHO MODE!", ctx.name);
+                return;
+            }
         }
-        if (balance >= 200 && cooldownWalkAwayTicks <= 40
+        if (balance >= 200
+                && shouldTriggerBlackout(ctx, blackout, lateRound, knifeReady)
                 && ctx.personality.aggression > 0.45f && ctx.random.nextFloat() < 0.35f) {
             WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
         }

@@ -3,12 +3,14 @@ package redero.wathebots.game;
 import dev.doctor4t.wathe.block.SmallDoorBlock;
 import dev.doctor4t.wathe.block_entity.DoorBlockEntity;
 import dev.doctor4t.wathe.cca.GameWorldComponent;
+import dev.doctor4t.wathe.cca.PlayerPsychoComponent;
 import dev.doctor4t.wathe.cca.PlayerShopComponent;
 import dev.doctor4t.wathe.entity.FirecrackerEntity;
 import dev.doctor4t.wathe.entity.PlayerBodyEntity;
 import dev.doctor4t.wathe.game.GameConstants;
 import dev.doctor4t.wathe.index.WatheEntities;
 import dev.doctor4t.wathe.index.WatheItems;
+import dev.doctor4t.wathe.index.WatheSounds;
 import dev.doctor4t.wathe.index.tag.WatheItemTags;
 import dev.doctor4t.wathe.network.GunShootPayload;
 import dev.doctor4t.wathe.network.KnifeStabPayload;
@@ -67,7 +69,22 @@ public final class WatheActions {
      * stowing offhand contraband/items, and moving hotbar contraband into main inventory (9..35)
      * when the hotbar has no empty slots.
      */
+    /** True while WATHE's Psycho Mode is actively running on {@code player}. */
+    public static boolean isPsychoActive(ServerPlayerEntity player) {
+        if (player == null) return false;
+        try {
+            return PlayerPsychoComponent.KEY.get(player).getPsychoTicks() > 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static int enforceEmptyHand(ServerPlayerEntity bot, boolean isKiller) {
+        // Psycho Mode locks the bat in hand — never unequip or stow the bat while psycho is active!
+        if (isPsychoActive(bot)) {
+            int batSlot = equipFromInventory(bot, s -> s.isOf(WatheItems.BAT));
+            return batSlot >= 0 ? batSlot : bot.getInventory().selectedSlot;
+        }
         PlayerInventory inv = bot.getInventory();
 
         // 1. Clear offhand contraband (or any offhand item for killers) into main inventory 9..35
@@ -270,8 +287,31 @@ public final class WatheActions {
     }
 
     /**
-     * Jam a door open/shut using a {@link WatheItems#CROWBAR}, emitting an audible
-     * {@code "crowbar"} noise that nearby bots can react to.
+     * Swing the {@link WatheItems#BAT} during Psycho Mode to kill {@code target} through
+     * WATHE's {@code PlayerEntityMixin} attack hook (requires full attack cooldown).
+     */
+    public static boolean tryBatHit(ServerPlayerEntity killer, ServerPlayerEntity target) {
+        if (!killer.isAlive() || killer.isSpectator() || !target.isAlive() || target.isSpectator()) {
+            return false;
+        }
+        if (!isPsychoActive(killer)) return false;
+        if (killer.distanceTo(target) > 3.2) return false;
+        if (equipFromInventory(killer, s -> s.isOf(WatheItems.BAT)) < 0) return false;
+        if (killer.getAttackCooldownProgress(0.5f) < 0.95f) return false;
+
+        killer.attack(target);
+        killer.swingHand(Hand.MAIN_HAND);
+        killer.resetLastAttackedTicks();
+        BotRegistry.broadcastNoise(killer.getServerWorld(), target.getPos(), 16.0,
+                killer.getUuid(), "bat", 0.90f);
+        LOGGER.info("[wathebots] {} (PSYCHO) struck {} with bat",
+                killer.getName().getString(), target.getName().getString());
+        return true;
+    }
+
+    /**
+     * Pry a door permanently open using a {@link WatheItems#CROWBAR}, matching WATHE's
+     * {@code CrowbarItem.useOnBlock} ({@link DoorBlockEntity#blast()} + {@code ITEM_CROWBAR_PRY}).
      */
     public static boolean tryCrowbarDoor(ServerPlayerEntity killer, BlockPos doorPos) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
@@ -285,16 +325,18 @@ public final class WatheActions {
                 && state.get(SmallDoorBlock.HALF) == DoubleBlockHalf.UPPER)
                 ? doorPos.down() : doorPos;
         if (!(world.getBlockEntity(lower) instanceof DoorBlockEntity doorBe)) return false;
-        if (doorBe.isJammed() || doorBe.isBlasted()) return false;
+        if (doorBe.isBlasted()) return false;
         if (equipFromInventory(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
 
-        doorBe.jam();
+        doorBe.blast();
+        world.playSound(null, lower.getX() + 0.5, lower.getY() + 1.0, lower.getZ() + 0.5,
+                WatheSounds.ITEM_CROWBAR_PRY, SoundCategory.BLOCKS, 1.0f, 1.0f);
         killer.swingHand(Hand.MAIN_HAND);
         killer.getItemCooldownManager().set(
                 WatheItems.CROWBAR, GameConstants.ITEM_COOLDOWNS.getOrDefault(WatheItems.CROWBAR, 200));
         BotRegistry.broadcastNoise(world, lower.toCenterPos(), 22.0,
                 killer.getUuid(), "crowbar", 0.85f);
-        LOGGER.info("[wathebots] {} crowbarred door at {}", killer.getName().getString(), lower);
+        LOGGER.info("[wathebots] {} pried open door with crowbar at {}", killer.getName().getString(), lower);
         return true;
     }
 
@@ -409,8 +451,12 @@ public final class WatheActions {
         shop.tryBuy(idx);
         boolean bought = shop.balance < before;
         if (bought) {
-            boolean isKiller = GameWorldComponent.KEY.get(bot.getWorld()).canUseKillerFeatures(bot);
-            enforceEmptyHand(bot, isKiller);
+            if (item == WatheItems.PSYCHO_MODE || isPsychoActive(bot)) {
+                equipFromInventory(bot, s -> s.isOf(WatheItems.BAT));
+            } else {
+                boolean isKiller = GameWorldComponent.KEY.get(bot.getWorld()).canUseKillerFeatures(bot);
+                enforceEmptyHand(bot, isKiller);
+            }
         }
         return bought;
     }

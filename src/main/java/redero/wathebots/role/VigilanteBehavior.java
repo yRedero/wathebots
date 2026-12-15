@@ -93,9 +93,11 @@ public class VigilanteBehavior implements RoleBehavior {
         for (ServerPlayerEntity other : world.getPlayers()) {
             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
             float conf = ctx.memory.suspicionConfidence(other.getUuid(), now);
+            boolean psycho = WatheActions.isPsychoActive(other)
+                    || other.getMainHandStack().isOf(dev.doctor4t.wathe.index.WatheItems.BAT);
             boolean suspiciousRoof = grid != null && grid.isSuspiciousExterior(other.getBlockPos())
                     && (ctx.personality.aggression >= 0.50f || conf >= 0.90f);
-            if (conf < minConfidence && !suspiciousRoof) continue;
+            if (!psycho && conf < minConfidence && !suspiciousRoof) continue;
             double dSq = other.squaredDistanceTo(bot);
             if (dSq < bestDistSq && bot.canSee(other)) {
                 bestDistSq = dSq;

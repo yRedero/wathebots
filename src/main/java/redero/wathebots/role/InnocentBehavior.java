@@ -54,18 +54,24 @@ public class InnocentBehavior implements RoleBehavior {
             bodyLookTicks = 0;
             socialPauseTicks = 0;
 
-            // Panic scream when fleeing from a knife holder (no quiet confiding to the killer!)
+            boolean psycho = redero.wathebots.game.WatheActions.isPsychoActive(killer)
+                    || killer.getMainHandStack().isOf(dev.doctor4t.wathe.index.WatheItems.BAT);
+            // Panic scream when fleeing from a knife/psycho killer (no quiet confiding to the killer!)
             BotReportBus.emitScream(
                     ctx,
                     killer.getUuid(),
                     killer.getName().getString(),
-                    "HELP! " + killer.getName().getString() + " has a knife!");
+                    psycho
+                            ? "HELP! " + killer.getName().getString() + " went psycho with a bat!"
+                            : "HELP! " + killer.getName().getString() + " has a knife!");
             BotReportBus.reportSighting(
                     ctx,
                     killer.getUuid(),
                     killer.getName().getString(),
-                    "I saw " + killer.getName().getString() + " with a knife!",
-                    0.85f,
+                    psycho
+                            ? killer.getName().getString() + " is in psycho mode!"
+                            : "I saw " + killer.getName().getString() + " with a knife!",
+                    psycho ? 1.0f : 0.85f,
                     false);
 
             Vec3d away = fleeTarget(bot.getServerWorld(), bot, killer.getPos());

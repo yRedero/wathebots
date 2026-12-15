@@ -82,6 +82,7 @@ public class Steering {
     private float animBasePitch;
     private int doorCooldownTicks;
     private BlockPos pendingCloseCabinDoor;
+    private boolean suppressDoorAutoOpen;
     private int gaitTick;
     private float gaitAmplitude;
     private float backoffStrafe;
@@ -189,6 +190,10 @@ public class Steering {
         this.onEquipKey = callback;
     }
 
+    public void setSuppressDoorAutoOpen(boolean suppress) {
+        this.suppressDoorAutoOpen = suppress;
+    }
+
     /** Set a smooth idle look angle (interpolated gradually each tick). */
     public void lookAtIdle(float yaw, float pitch) {
         this.desiredYaw = yaw;
@@ -208,9 +213,14 @@ public class Steering {
      * or gait weave (used on the narrow outside bar/ledge and doorway threshold).
      */
     public void walkPreciselyTo(Vec3d point, float forwardScale) {
+        walkPreciselyTo(point, forwardScale, false);
+    }
+
+    public void walkPreciselyTo(Vec3d point, float forwardScale, boolean sneak) {
         double dx = point.x - bot.getX();
         double dz = point.z - bot.getZ();
         double horiz = Math.sqrt(dx * dx + dz * dz);
+        actionPack.setSneaking(sneak);
         if (horiz < 0.04) {
             actionPack.setForward(0.0f);
             actionPack.setStrafing(0.0f);
@@ -221,7 +231,7 @@ public class Steering {
         actionPack.look(yaw, 0.0f);
         actionPack.setSprinting(false);
         actionPack.setStrafing(0.0f);
-        actionPack.setForward(MathHelper.clamp(forwardScale, 0.25f, 1.0f));
+        actionPack.setForward(MathHelper.clamp(forwardScale, 0.20f, 1.0f));
     }
 
     /**
@@ -243,9 +253,14 @@ public class Steering {
     }
 
     public void holdStill() {
+        holdStill(false);
+    }
+
+    public void holdStill(boolean sneak) {
         actionPack.setForward(0.0f);
         actionPack.setStrafing(0.0f);
         actionPack.setSprinting(false);
+        actionPack.setSneaking(sneak);
     }
 
     /** Briefly crouch-tap 2–3 times as a friendly non-verbal "peace sign" greeting. */
@@ -430,9 +445,16 @@ public class Steering {
             return true;
         }
 
-        // Open closed doors right in front of the bot (only once actually facing the door)
-        if (doorCooldownTicks == 0) {
+        // Open closed doors right in front of the bot (never bare-hand open exterior roof-ledge doors!)
+        if (doorCooldownTicks == 0 && !suppressDoorAutoOpen) {
             Optional<BlockPos> door = NavTargets.findClosedDoorAhead(bot);
+            if (door.isPresent()) {
+                BlockPos d = door.get();
+                var navGrid = redero.wathebots.nav.NavGridManager.get();
+                if (navGrid != null && navGrid.isExteriorRoofDoor(d)) {
+                    door = Optional.empty();
+                }
+            }
             if (door.isPresent()) {
                 BlockPos d = door.get();
                 if ("keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {

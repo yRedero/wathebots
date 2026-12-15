@@ -98,6 +98,8 @@ public final class TrainNavGrid {
     private final Map<Integer, String> doorKeys = new ConcurrentHashMap<>();
     /** Base positions of vertical ladders discovered during sampling (for roof climbs). */
     private final Set<BlockPos> ladderBases = ConcurrentHashMap.newKeySet();
+    /** Exterior vestibule doors adjacent to roof ladders (never auto-opened by casual wandering). */
+    private final Set<BlockPos> exteriorRoofDoors = ConcurrentHashMap.newKeySet();
     /** Dynamic wagon landmark anchors discovered during sampling (bar, dining, cabins, outside). */
     private final Set<BlockPos> barAnchors = ConcurrentHashMap.newKeySet();
     private final Set<BlockPos> diningAnchors = ConcurrentHashMap.newKeySet();
@@ -186,6 +188,7 @@ public final class TrainNavGrid {
         if (done && components == null) {
             computeNeighborMasks(world);
             computeComponents();
+            indexExteriorRoofDoors(world);
         }
         return done;
     }
@@ -578,6 +581,35 @@ public final class TrainNavGrid {
 
     public List<BlockPos> ladderBases() {
         return List.copyOf(ladderBases);
+    }
+
+    /** True if {@code pos} (lower or upper half) is an exterior vestibule door leading to an outside ledge/ladder. */
+    public boolean isExteriorRoofDoor(BlockPos pos) {
+        if (pos == null) return false;
+        return exteriorRoofDoors.contains(pos) || exteriorRoofDoors.contains(pos.down());
+    }
+
+    private void indexExteriorRoofDoors(ServerWorld world) {
+        for (BlockPos ladder : ladderBases) {
+            Direction towardWall = null;
+            for (Direction d : Direction.Type.HORIZONTAL) {
+                BlockPos behind = ladder.offset(d);
+                if (!world.getBlockState(behind).getCollisionShape(world, behind).isEmpty()) {
+                    towardWall = d;
+                    break;
+                }
+            }
+            if (towardWall == null) continue;
+            Direction left = towardWall.rotateYCounterclockwise();
+            Direction right = towardWall.rotateYClockwise();
+            for (Direction side : new Direction[]{left, right}) {
+                BlockPos candidate = ladder.offset(side).offset(towardWall);
+                if (isDoor(candidate.getX(), candidate.getY(), candidate.getZ())) {
+                    exteriorRoofDoors.add(candidate.toImmutable());
+                    exteriorRoofDoors.add(candidate.up().toImmutable());
+                }
+            }
+        }
     }
 
     /** Describe which wagon/zone {@code pos} is in (passed as context to the LLM). */

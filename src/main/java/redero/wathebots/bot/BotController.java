@@ -878,8 +878,44 @@ public class BotController {
         roofRoute = null;
         roofTimerTicks = 0;
         ambushTargetId = null;
-        steering.holdStill();
+        steering.setSuppressDoorAutoOpen(false);
+        steering.holdStill(false);
         redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
+    }
+
+    private boolean isBlackoutActive() {
+        try {
+            return dev.doctor4t.wathe.cca.WorldBlackoutComponent.KEY.get(bot.getWorld()).isBlackoutActive();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** True if any non-teammate player can see the bot or {@code doorPos} (or is within 5.5 blk of the door). */
+    private boolean hasExteriorWitness(BlockPos doorPos, double range) {
+        ServerWorld world = bot.getServerWorld();
+        var game = GameWorldComponent.KEY.get(world);
+        boolean ffa = game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.SECRET_MURDER
+                || game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.LOOSE_ENDS;
+        var killers = ffa ? java.util.Set.<UUID>of() : game.getAllKillerTeamPlayers();
+        double rSq = range * range;
+        Vec3d doorCenter = doorPos.toCenterPos();
+        for (ServerPlayerEntity other : world.getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (killers.contains(other.getUuid())) continue;
+            if (other.squaredDistanceTo(doorCenter) <= 5.5 * 5.5) return true;
+            if (other.squaredDistanceTo(bot) <= rSq && other.canSee(bot)) return true;
+            if (other.squaredDistanceTo(doorCenter) <= rSq
+                    && NavTargets.hasClearBlockSight(world, other, doorPos)) return true;
+        }
+        return false;
+    }
+
+    /** Verify solid ledge/floor support exists directly under {@code pos} before stepping outside. */
+    private static boolean hasExteriorLedgeSupport(ServerWorld world, BlockPos pos) {
+        if (!world.isChunkLoaded(pos)) return false;
+        if (!world.getBlockState(pos).getCollisionShape(world, pos).isEmpty()) return true;
+        return !world.getBlockState(pos.down()).getCollisionShape(world, pos.down()).isEmpty();
     }
 
     private void tickRoofRoute() {
@@ -908,23 +944,33 @@ public class BotController {
 
         var d = roofRoute.towardWall();
         Vec3d doorCenter = roofRoute.doorPos().toCenterPos();
-        // Keep the player hitbox (r=0.30) cleanly CLEAR of the train wall corner while sliding sideways!
-        // Block center (0.5) keeps the edge 0.20 clear of the wall and still squarely on the 0.5-wide gold_ledge.
+        // Hug the train wall side (+towardWall * 0.16) of the 0.5-wide exterior ledge (player radius=0.30,
+        // leaving 0.04 clearance from the wall and 0.16 inside the outer drop edge — never negative/outward!).
         Vec3d outsideHug = new Vec3d(
-                roofRoute.outsideStand().getX() + 0.5 - d.getOffsetX() * 0.05,
+                roofRoute.outsideStand().getX() + 0.5 + d.getOffsetX() * 0.16,
                 roofRoute.outsideStand().getY(),
-                roofRoute.outsideStand().getZ() + 0.5 - d.getOffsetZ() * 0.05);
+                roofRoute.outsideStand().getZ() + 0.5 + d.getOffsetZ() * 0.16);
         Vec3d ladderHug = new Vec3d(
-                roofRoute.ladderBase().getX() + 0.5 - d.getOffsetX() * 0.05,
+                roofRoute.ladderBase().getX() + 0.5 + d.getOffsetX() * 0.16,
                 roofRoute.ladderBase().getY(),
-                roofRoute.ladderBase().getZ() + 0.5 - d.getOffsetZ() * 0.05);
+                roofRoute.ladderBase().getZ() + 0.5 + d.getOffsetZ() * 0.16);
 
         switch (roofPhase) {
             case APPROACH_INSIDE -> {
                 Vec3d insideTarget = roofRoute.insideStand().toCenterPos();
                 double dx = insideTarget.x - bot.getX();
                 double dz = insideTarget.z - bot.getZ();
-                if (dx * dx + dz * dz <= 1.3 * 1.3) {
+                double distSq = dx * dx + dz * dz;
+                // Suppress bare-hand door auto-open near the exterior door so OPEN_DOOR checks witnesses & uses crowbar!
+                steering.setSuppressDoorAutoOpen(distSq <= 4.0 * 4.0);
+                if (!roofForceOpen && distSq <= 6.0 * 6.0 && !isBlackoutActive()
+                        && hasExteriorWitness(roofRoute.doorPos(), 14.0)) {
+                    LOGGER.info("[wathebots] {} aborted exterior approach (witnesses near {})", name, roofRoute.doorPos());
+                    abortRoofRoute();
+                    if (behavior instanceof KillerBehavior kb) kb.onRoofAmbushFinished(this);
+                    return;
+                }
+                if (distSq <= 1.25 * 1.25) {
                     steering.stop();
                     roofPhase = RoofPhase.OPEN_DOOR;
                     roofTimerTicks = 0;
@@ -934,13 +980,29 @@ public class BotController {
                     moveTo(insideTarget, false);
                 }
                 if (steering.tick()) {
-                    steering.walkPreciselyTo(insideTarget, 0.7f);
+                    steering.walkPreciselyTo(insideTarget, 0.65f, false);
                 }
             }
             case OPEN_DOOR -> {
-                steering.holdStill();
+                steering.setSuppressDoorAutoOpen(true);
+                steering.holdStill(false);
                 steering.face(doorCenter);
                 var world = bot.getServerWorld();
+                // Re-check witnesses right at the door before pulling crowbar or opening it!
+                if (!roofForceOpen && !isBlackoutActive() && hasExteriorWitness(roofRoute.doorPos(), 14.0)) {
+                    LOGGER.info("[wathebots] {} aborted exterior door open (witnesses spotted at {})", name, roofRoute.doorPos());
+                    abortRoofRoute();
+                    if (behavior instanceof KillerBehavior kb) kb.onRoofAmbushFinished(this);
+                    return;
+                }
+                // Verify exterior ledge support actually exists before stepping out
+                if (!hasExteriorLedgeSupport(world, roofRoute.outsideStand())
+                        || !hasExteriorLedgeSupport(world, roofRoute.ladderBase())) {
+                    LOGGER.warn("[wathebots] {} aborted exterior exit — missing ledge support at {}", name, roofRoute.outsideStand());
+                    abortRoofRoute();
+                    if (behavior instanceof KillerBehavior kb) kb.onRoofAmbushFinished(this);
+                    return;
+                }
                 var st = world.getBlockState(roofRoute.doorPos());
                 boolean isOpen = st.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
                         && st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN);
@@ -950,7 +1012,7 @@ public class BotController {
                         if (be instanceof dev.doctor4t.wathe.block_entity.DoorBlockEntity doorBe) {
                             if (redero.wathebots.game.WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
                                     && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) {
-                                requestHoldItem(14);
+                                requestHoldItem(16);
                                 redero.wathebots.game.WatheActions.tryCrowbarDoor(bot, roofRoute.doorPos());
                             } else if (roofForceOpen) {
                                 doorBe.toggle(false);
@@ -962,6 +1024,7 @@ public class BotController {
                     if (roofTimerTicks > 40) {
                         LOGGER.warn("[wathebots] {} could not open exterior door {}", name, roofRoute.doorPos());
                         abortRoofRoute();
+                        if (behavior instanceof KillerBehavior kb) kb.onRoofAmbushFinished(this);
                     }
                     return;
                 }
@@ -971,25 +1034,30 @@ public class BotController {
             case STEP_OUTSIDE -> {
                 double dx = outsideHug.x - bot.getX();
                 double dz = outsideHug.z - bot.getZ();
-                if (dx * dx + dz * dz <= 0.35 * 0.35) {
-                    steering.holdStill();
-                    // Always slide 1 block to the side beside the solid wall (never hide straight in front of the open door!)
+                if (dx * dx + dz * dz <= 0.25 * 0.25) {
+                    steering.holdStill(true);
+                    bot.setVelocity(0.0, bot.getVelocity().y, 0.0);
+                    bot.velocityModified = true;
+                    // Always slide 1 block to the side beside the solid wall while sneaking
                     roofPhase = RoofPhase.SLIDE_TO_LADDER;
                     roofTimerTicks = 0;
                     return;
                 }
-                steering.walkPreciselyTo(outsideHug, 0.7f);
+                // Hold SNEAK so vanilla clipAtLedge() makes falling off the narrow exterior bar impossible!
+                steering.walkPreciselyTo(outsideHug, 0.45f, true);
             }
             case SLIDE_TO_LADDER -> {
                 double dx = ladderHug.x - bot.getX();
                 double dz = ladderHug.z - bot.getZ();
-                if (dx * dx + dz * dz <= 0.40 * 0.40) {
-                    steering.holdStill();
+                if (dx * dx + dz * dz <= 0.28 * 0.28) {
+                    steering.holdStill(roofAmbushOnly);
+                    bot.setVelocity(0.0, bot.getVelocity().y, 0.0);
+                    bot.velocityModified = true;
                     roofPhase = roofAmbushOnly ? RoofPhase.AMBUSH_LEDGE : RoofPhase.CLIMB_LADDER;
                     roofTimerTicks = 0;
                     return;
                 }
-                steering.walkPreciselyTo(ladderHug, 0.6f);
+                steering.walkPreciselyTo(ladderHug, 0.42f, true);
             }
             case CLIMB_LADDER -> {
                 if (bot.getY() >= roofRoute.roofTargetY() - 0.35) {
@@ -1038,7 +1106,7 @@ public class BotController {
                 steering.walkPreciselyTo(centerTarget, 0.75f);
             }
             case AMBUSH_LEDGE -> {
-                steering.holdStill();
+                steering.holdStill(true);
                 steering.face(doorCenter);
                 // Item 4.3: ambush lone investigators within 3.8 blk with LOS → AMBUSH_STRIKE,
                 // or escape straight up the ladder to the roof if 2+ players arrive!
@@ -1673,6 +1741,11 @@ public class BotController {
     }
 
     private void tickEmptyHandGuard() {
+        if (redero.wathebots.game.WatheActions.isPsychoActive(bot)) {
+            redero.wathebots.game.WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.BAT));
+            contrabandHeldNoWindowTicks = 0;
+            return;
+        }
         boolean isKiller = role != null && role.canUseKiller();
         if (watchdogCooldownTicks > 0) watchdogCooldownTicks--;
         if (allowHeldItemTicks > 0) {
