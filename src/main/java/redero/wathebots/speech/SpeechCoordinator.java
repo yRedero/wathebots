@@ -16,10 +16,12 @@ import redero.wathebots.speech.SpeechScheduler.Lane;
 import redero.wathebots.speech.SpeechScheduler.Priority;
 import redero.wathebots.speech.SpeechScheduler.SpeechJob;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -44,7 +46,19 @@ public final class SpeechCoordinator {
             "PERSUASION_NO_GUN");
 
     private static final Pattern ACTION_TAG = Pattern.compile("\\[ACTION:([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
-    private static final Pattern LEAKED_HEADER = Pattern.compile("^(?:Tone|Event|Context|Recent clues)\\s*:.*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LEAKED_HEADER = Pattern.compile("^(?:Tone|Event|Context|Recent clues|Memory|Info)\\s*:.*$", Pattern.CASE_INSENSITIVE);
+    /** P5c: always-blocked meta / secret-role self-outing phrases. */
+    private static final Pattern ROLE_LEAK_META = Pattern.compile(
+            "(?i)\\b(?:i\\s*(?:am|'m|m)\\s+(?:the|a)\\s+(?:killer|murderer|vigilante|assassin)"
+                    + "|as\\s+(?:the|a)\\s+(?:killer|vigilante)"
+                    + "|my\\s+(?:secret\\s+)?role\\b"
+                    + "|my\\s+job\\s+is\\s+to\\s+kill"
+                    + "|killer\\s+team|fellow\\s+killer|my\\s+teammate"
+                    + "|system\\s+prompt|language\\s+model)\\b");
+    /** P5c: contraband/weapon words that must be backed by MemoryDigest, detail, or player speech. */
+    private static final List<String> CONTRABAND_WORDS = List.of(
+            "knife", "crowbar", "poison", "scorpion", "body bag", "lockpick", "grenade", "psycho", "revolver");
+    private static final AtomicLong LEAK_GUARD_HITS = new AtomicLong();
 
     /** Ring buffer of recent utterances for {@code /wathebots speech transcript}: {tick, speaker, lane, tone, text}. */
     private static final java.util.Deque<String[]> TRANSCRIPT = new java.util.concurrent.ConcurrentLinkedDeque<>();
@@ -180,17 +194,28 @@ public final class SpeechCoordinator {
                 mode, intent, allowedActionsMask, sessionId));
     }
 
-    /** P5c: server-side action pre-gating (expanded with STOP_FOLLOW / LEAD_TO_CLUE in Commit 7). */
+    /**
+     * P5c: compute the exact bitmask of actions legal for {@code bot} right now.
+     * Both the client prompt and server execution honor this mask so speech never
+     * contradicts actual bot behavior.
+     */
     public static int computeAllowedActionsMask(BotController bot, ServerPlayerEntity partner, String intent, long now) {
         if (bot == null) return 0;
         int mask = LlmJobPayload.ACT_GOTO_CAR | LlmJobPayload.ACT_SUSPECT
                 | LlmJobPayload.ACT_VOUCH | LlmJobPayload.ACT_BACK_AWAY;
         if (partner != null) {
-            boolean suspected = bot.memory.isSuspectedKiller(partner.getUuid(), now);
-            boolean isKiller = bot.role != null && bot.role.canUseKiller();
-            if (isKiller || (!suspected && bot.memory.getTrust(partner.getUuid()) >= 0.35f)) {
-                mask |= LlmJobPayload.ACT_FOLLOW;
+            if (bot.isFollowing(partner.getUuid())) {
+                mask |= LlmJobPayload.ACT_STOP_FOLLOW;
+            } else {
+                boolean suspected = bot.memory.isSuspectedKiller(partner.getUuid(), now);
+                boolean isKiller = bot.role != null && bot.role.canUseKiller();
+                if (isKiller || (!suspected && bot.memory.getTrust(partner.getUuid()) >= 0.35f)) {
+                    mask |= LlmJobPayload.ACT_FOLLOW;
+                }
             }
+        }
+        if (bot.lastBodyOrCluePos() != null) {
+            mask |= LlmJobPayload.ACT_LEAD_TO_CLUE;
         }
         return mask;
     }
@@ -218,17 +243,73 @@ public final class SpeechCoordinator {
         }
 
         String clean = sanitize(body, job.speaker().name);
+        if (clean.isEmpty()) return null;
+
+        // P5c: Unbacked-Role Leak Guard — block secret-role self-outing or ungrounded contraband slips
+        String leakReason = checkLeakGuard(job, clean, digest);
+        if (leakReason != null) {
+            LEAK_GUARD_HITS.incrementAndGet();
+            LOGGER.warn("[wathebots] leak guard blocked line from {} ({}): \"{}\"",
+                    job.speaker().name, leakReason, clean);
+            long now = server != null && server.getOverworld() != null ? server.getOverworld().getTime() : 0L;
+            if (SpeechScheduler.retryRewrite(server, job,
+                    "REWRITE: speak like an ordinary passenger; NEVER mention roles, teams, or weapons you haven't seen",
+                    retries, now)) {
+                return null;
+            }
+            String safe = PhraseBank.shrug(job.speaker(), job.greeting());
+            if (safe != null && !safe.isBlank()) {
+                emitUtterance(job.speaker(), job.tone(), job.maxRange(), job.priority().ordinal(),
+                        safe, 'C', "LEAK_FALLBACK");
+            }
+            return safe;
+        }
+
         if (actionSpec != null && !actionSpec.isEmpty()) {
             final String finalAction = actionSpec;
             server.execute(() -> executeBotAction(server, job, finalAction));
         }
-        if (clean.isEmpty()) return null;
 
         emitUtterance(job.speaker(), job.tone(), job.maxRange(), job.priority().ordinal(), clean, 'C',
                 job.phraseKey() != null ? job.phraseKey() : "LLM");
         LOGGER.debug("[wathebots] utterance from {} (via {}): {}",
                 job.speaker().name, fromClient.getName().getString(), clean);
         return clean;
+    }
+
+    /** Returns a short violation reason if {@code text} leaks role/unbacked contraband, else {@code null}. */
+    private static String checkLeakGuard(SpeechJob job, String text, String digest) {
+        BotConfig cfg = BotConfig.get();
+        if (!cfg.speechLeakGuard || text == null || text.isBlank()) return null;
+        if (ROLE_LEAK_META.matcher(text).find()) {
+            return "role_meta";
+        }
+        boolean isKiller = job.speaker() != null && job.speaker().role != null
+                && job.speaker().role.canUseKiller();
+        if (!cfg.speechLeakGuardHardcore && !isKiller) return null;
+
+        String lowerOut = text.toLowerCase(Locale.ROOT);
+        String grounding = ((digest == null ? "" : digest) + " "
+                + (job.detail() == null ? "" : job.detail()) + " "
+                + (job.heardPrompt() == null ? "" : job.heardPrompt())).toLowerCase(Locale.ROOT);
+        for (String word : CONTRABAND_WORDS) {
+            if (containsWord(lowerOut, word) && !grounding.contains(word)) {
+                return "unbacked_" + word.replace(' ', '_');
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsWord(String haystack, String needle) {
+        int idx = haystack.indexOf(needle);
+        while (idx >= 0) {
+            boolean leftOk = idx == 0 || !Character.isLetterOrDigit(haystack.charAt(idx - 1));
+            int end = idx + needle.length();
+            boolean rightOk = end >= haystack.length() || !Character.isLetterOrDigit(haystack.charAt(end));
+            if (leftOk && rightOk) return true;
+            idx = haystack.indexOf(needle, idx + 1);
+        }
+        return false;
     }
 
     /**
@@ -305,44 +386,59 @@ public final class SpeechCoordinator {
         long now = bot.bot.getServerWorld().getTime();
         boolean applied = false;
 
+        int mask = job.allowedActionsMask();
         switch (key) {
             case "GOTO_CAR", "GOTO", "CHECK_CAR", "INVESTIGATE" -> {
-                if (!arg.isEmpty()) {
+                if ((mask & LlmJobPayload.ACT_GOTO_CAR) != 0 && !arg.isEmpty()) {
                     applied = bot.applyLlmGotoLandmark(arg);
                 }
             }
             case "FOLLOW", "FOLLOW_PLAYER", "FOLLOW_SPEAKER" -> {
-                if (prompter != null) {
+                if ((mask & LlmJobPayload.ACT_FOLLOW) != 0 && prompter != null) {
                     applied = bot.applyLlmFollow(prompter, 20 * 25);
                 }
             }
+            case "STOP_FOLLOW", "STAY", "SPLIT_UP" -> {
+                if ((mask & LlmJobPayload.ACT_STOP_FOLLOW) != 0) {
+                    applied = bot.applyLlmStopFollow();
+                }
+            }
+            case "LEAD_TO_CLUE", "SHOW_BODY", "LEAD" -> {
+                if ((mask & LlmJobPayload.ACT_LEAD_TO_CLUE) != 0) {
+                    applied = bot.applyLlmLeadToClue(prompter);
+                }
+            }
             case "BACK_AWAY", "FLEE", "STAY_AWAY" -> {
-                if (prompter != null) {
+                if ((mask & LlmJobPayload.ACT_BACK_AWAY) != 0 && prompter != null) {
                     bot.applyLlmBackAway(prompter.getPos());
                     applied = true;
                 }
             }
             case "SUSPECT" -> {
-                ServerPlayerEntity target = findPlayerLoose(server, arg);
-                if (target != null && !target.getUuid().equals(bot.bot.getUuid())) {
-                    float trust = prompter != null ? bot.memory.getTrust(prompter.getUuid()) : 0.55f;
-                    float cred = prompter != null ? bot.memory.getCredibility(prompter.getUuid()) : 0.8f;
-                    float conf = Math.min(0.85f, 0.55f * trust * cred
-                            + (bot.personality.quirk == BotPersonality.Quirk.PARANOID ? 0.18f : 0.0f));
-                    if (conf > 0.22f) {
-                        bot.memory.reportSuspicion(target.getUuid(), "llm_dialogue", conf, now + 20L * 45L);
-                        bot.memory.addClue("SUSPECTED", target.getName().getString(), "from conversation", now, conf);
-                        applied = true;
+                if ((mask & LlmJobPayload.ACT_SUSPECT) != 0) {
+                    ServerPlayerEntity target = findPlayerLoose(server, arg);
+                    if (target != null && !target.getUuid().equals(bot.bot.getUuid())) {
+                        float trust = prompter != null ? bot.memory.getTrust(prompter.getUuid()) : 0.55f;
+                        float cred = prompter != null ? bot.memory.getCredibility(prompter.getUuid()) : 0.8f;
+                        float conf = Math.min(0.85f, 0.55f * trust * cred
+                                + (bot.personality.quirk == BotPersonality.Quirk.PARANOID ? 0.18f : 0.0f));
+                        if (conf > 0.22f) {
+                            bot.memory.reportSuspicion(target.getUuid(), "llm_dialogue", conf, now + 20L * 45L);
+                            bot.memory.addClue("SUSPECTED", target.getName().getString(), "from conversation", now, conf);
+                            applied = true;
+                        }
                     }
                 }
             }
             case "VOUCH", "TRUST" -> {
-                ServerPlayerEntity target = findPlayerLoose(server, arg);
-                if (target != null && !target.getUuid().equals(bot.bot.getUuid())) {
-                    float trust = prompter != null ? bot.memory.getTrust(prompter.getUuid()) : 0.5f;
-                    if (trust >= 0.40f) {
-                        bot.memory.recordVouch(target.getUuid());
-                        applied = true;
+                if ((mask & LlmJobPayload.ACT_VOUCH) != 0) {
+                    ServerPlayerEntity target = findPlayerLoose(server, arg);
+                    if (target != null && !target.getUuid().equals(bot.bot.getUuid())) {
+                        float trust = prompter != null ? bot.memory.getTrust(prompter.getUuid()) : 0.5f;
+                        if (trust >= 0.40f) {
+                            bot.memory.recordVouch(target.getUuid());
+                            applied = true;
+                        }
                     }
                 }
             }
@@ -406,9 +502,16 @@ public final class SpeechCoordinator {
         return sb.length() > 256 ? sb.substring(0, 256) : sb.toString();
     }
 
+    public static long leakGuardHits() {
+        return LEAK_GUARD_HITS.get();
+    }
+
     public static String status() {
-        return String.format(Locale.ROOT, "llmWorkers=%d %s | %s",
+        return String.format(Locale.ROOT, "llmWorkers=%d(idle=%d) sessions=%d leakGuard=%d | %s | %s",
                 SpeechPayloads.llmClients().size(),
+                SpeechPayloads.idleLlmWorkerCount(),
+                DialogueSession.activeCount(),
+                LEAK_GUARD_HITS.get(),
                 SpeechScheduler.status(),
                 SpeechNlu.telemetry());
     }

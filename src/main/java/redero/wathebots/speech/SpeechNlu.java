@@ -13,6 +13,7 @@ import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
 import redero.wathebots.nav.NavGridManager;
 import redero.wathebots.net.SpeechPayloads;
+import redero.wathebots.net.SpeechPayloads.LlmJobPayload;
 import redero.wathebots.speech.SpeechScheduler.Priority;
 
 import java.util.ArrayDeque;
@@ -46,6 +47,20 @@ import static redero.wathebots.WatheBots.LOGGER;
 public final class SpeechNlu {
     /** Where a transcript came from (G.1). */
     public enum Source { STT, CHAT }
+
+    /** P5c: coarse conversational intent used to focus MemoryDigest scoring & prompt guidance. */
+    public enum SpeechIntent {
+        QUESTION_ALIBI,
+        QUESTION_WITNESS,
+        QUESTION_SUSPECT,
+        QUESTION_ACCUSER,
+        REQUEST_ACTION,
+        POISON_ALERT,
+        LOCATION_QUERY,
+        GREETING,
+        QUESTION_OTHER,
+        STATEMENT
+    }
 
     private static final double FALLBACK_HEAR_RANGE = 22.0;
     private static final double WHISPER_DIVISOR = 2.75;
@@ -428,14 +443,23 @@ public final class SpeechNlu {
                 speakToSpeaker(promoted, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
                 handled.add(promoted.bot.getUuid());
             } else {
-                int maxResponders = sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
-                        ? Math.min(2, sorted.size()) : 1;
-                int sent = 0;
-                for (BotController responder : sorted) {
-                    if (sent >= maxResponders) break;
-                    speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
-                    handled.add(responder.bot.getUuid());
-                    sent++;
+                // P5c: dispatch primary responder immediately; queue optional 2nd nearby bot sequentially
+                // so the two bots react to each other instead of talking over each other simultaneously.
+                BotController primary = sorted.get(0);
+                speakToSpeaker(primary, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+                handled.add(primary.bot.getUuid());
+                if (sorted.size() >= 2 && primary.bot.squaredDistanceTo(speaker) <= 10.0 * 10.0) {
+                    BotController secondary = sorted.get(1);
+                    if (secondary.bot.squaredDistanceTo(speaker) <= 10.0 * 10.0) {
+                        if (hasLlmClients()) {
+                            SpeechIntent secIntent = classifyIntent(lower, isGreeting, isPoisonAlert, isAccusation);
+                            DialogueSession.queueSecondary(primary, secondary, speaker, transcript,
+                                    tone, secIntent.name(), maxRange, isGreeting, now);
+                        } else {
+                            speakToSpeaker(secondary, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+                        }
+                        handled.add(secondary.bot.getUuid());
+                    }
                 }
             }
         }
@@ -480,16 +504,30 @@ public final class SpeechNlu {
         }
         String lowerT = transcript.toLowerCase(Locale.ROOT);
         boolean locQuestion = isLocationQuestionPhrase(lowerT);
+        boolean poisonQ = isPoisonAlertPhrase(lowerT);
+        boolean accLike = lowerT.contains("knife") || lowerT.contains("killed") || lowerT.contains("killer")
+                || lowerT.contains("murder") || lowerT.contains("gun") || lowerT.contains("sus");
+        SpeechIntent intent = classifyIntent(lowerT, greeting, poisonQ, accLike);
+
         String speakerArea = describeArea(speaker.getPos());
         String detail = String.format(Locale.ROOT,
-                "Speaker=%s(trust=%.2f,area=%s) Address=%s Players=%s",
-                speaker.getName().getString(), responder.memory.getTrust(speaker.getUuid()),
-                speakerArea, address, rosterSnippet(speaker));
+                "Speaker=%s(area=%s) Address=%s Players=%s",
+                speaker.getName().getString(), speakerArea, address, rosterSnippet(speaker));
         if (locQuestion) detail += " | asked where you are: answer with your exact Location";
         if ("whisper".equals(tone)) detail += " | whispered: lean in, answering quietly";
-        // Item 2.3: only dispatch to Lane-C LLM when at least one LLM worker is online;
-        // otherwise fall back cleanly to Lane-S PhraseBank without queueing into the void.
-        UUID llmPrompter = hasLlmClients() ? speaker.getUuid() : null;
+
+        // Item 2.3 + P5c: open provisional DialogueSession (focus lock + history) & pre-gate allowed actions
+        boolean llmOnline = hasLlmClients();
+        UUID llmPrompter = llmOnline ? speaker.getUuid() : null;
+        int sessionId = 0;
+        int allowedMask = 0;
+        if (llmOnline) {
+            boolean direct = resolved.mode() == NameResolver.Mode.DIRECT;
+            DialogueSession.Session session = DialogueSession.beginProvisional(
+                    responder, speaker, transcript, direct, now);
+            sessionId = session != null ? session.sessionId : 0;
+            allowedMask = SpeechCoordinator.computeAllowedActionsMask(responder, speaker, intent.name(), now);
+        }
         String fallbackKey = locQuestion ? "LOCATION_SELF" : (greeting ? "GREETING_REPLY" : "CONVERSATION_SHRUG");
         SpeechCoordinator.requestSpeech(
                 responder, tone, "PLAYER_CONVERSATION",
@@ -500,7 +538,48 @@ public final class SpeechNlu {
                 llmPrompter,
                 maxRange,
                 Priority.P1_CONVERSATIONAL,
-                greeting);
+                greeting,
+                null,
+                LlmJobPayload.MODE_CONVERSATION,
+                intent.name(),
+                allowedMask,
+                sessionId);
+    }
+
+    /** P5c: fast heuristic intent classifier (English + basic German keywords) to guide MemoryDigest. */
+    public static SpeechIntent classifyIntent(String lower, boolean isGreeting,
+                                              boolean isPoisonAlert, boolean isAccusation) {
+        if (lower == null || lower.isBlank()) return SpeechIntent.STATEMENT;
+        if (isPoisonAlert) return SpeechIntent.POISON_ALERT;
+        if (isLocationQuestionPhrase(lower)) return SpeechIntent.LOCATION_QUERY;
+        if (lower.contains("where were you") || lower.contains("what were you doing")
+                || lower.contains("alibi") || lower.contains("wo warst du")) {
+            return SpeechIntent.QUESTION_ALIBI;
+        }
+        if (lower.contains("follow me") || lower.contains("come with") || lower.contains("stop following")
+                || lower.contains("stay here") || lower.contains("split up")
+                || lower.contains("show me") || lower.contains("lead me")
+                || lower.contains("check the ") || lower.contains("go to ")
+                || lower.contains("komm mit") || lower.contains("zeig mir")) {
+            return SpeechIntent.REQUEST_ACTION;
+        }
+        if (lower.contains("who do you suspect") || lower.contains("who is it") || lower.contains("who's sus")
+                || lower.contains("who is sus") || lower.contains("who did it") || lower.contains("trust ")
+                || lower.contains("wer war") || lower.contains("verdächtig")) {
+            return SpeechIntent.QUESTION_SUSPECT;
+        }
+        if (lower.contains("did you see") || lower.contains("have you seen") || lower.contains("see anyone")
+                || lower.contains("anyone in") || lower.contains("who was in") || lower.contains("hear anything")
+                || lower.contains("saw ") || lower.contains("hast du ") || lower.contains("gesehen")) {
+            return SpeechIntent.QUESTION_WITNESS;
+        }
+        if (isAccusation) return SpeechIntent.QUESTION_ACCUSER;
+        if (isGreeting) return SpeechIntent.GREETING;
+        if (lower.endsWith("?") || lower.startsWith("who ") || lower.startsWith("what ")
+                || lower.startsWith("where ") || lower.startsWith("why ") || lower.startsWith("did ")) {
+            return SpeechIntent.QUESTION_OTHER;
+        }
+        return SpeechIntent.STATEMENT;
     }
 
     /** Item 2.1: pick nearest bot within 9 blk in speaker's ~55° facing cone, or <=12 blk for question-like lines. */

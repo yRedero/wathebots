@@ -2009,6 +2009,34 @@ public class BotController {
         return true;
     }
 
+    public boolean isFollowing(UUID playerId) {
+        return llmFollowTicks > 0 && playerId != null && playerId.equals(llmFollowId);
+    }
+
+    /** P5c: called on server thread when the bot's LLM chooses {@code [ACTION:STOP_FOLLOW]}. */
+    public boolean applyLlmStopFollow() {
+        if (llmFollowId == null && llmFollowTicks <= 0) return false;
+        llmFollowId = null;
+        llmFollowTicks = 0;
+        steering.stop();
+        return true;
+    }
+
+    /** P5c: called on server thread when the bot's LLM chooses {@code [ACTION:LEAD_TO_CLUE]}. */
+    public boolean applyLlmLeadToClue(ServerPlayerEntity companion) {
+        if (lastBodyOrCluePos == null) return false;
+        if (bot.hasVehicle()) bot.stopRiding();
+        seated = false;
+        llmFollowId = null;
+        llmFollowTicks = 0;
+        clearConversationFocus();
+        llmInvestigatePos = lastBodyOrCluePos;
+        llmInvestigateTicks = 20 * 30;
+        // Walk (not sprint) so the player can keep up while being led to the scene
+        moveTo(llmInvestigatePos, false);
+        return true;
+    }
+
     /** Called on server thread when the bot's LLM chooses {@code [ACTION:FOLLOW]}. */
     public boolean applyLlmFollow(ServerPlayerEntity leader, int durationTicks) {
         if (leader == null || !leader.isAlive() || leader.isSpectator()) return false;

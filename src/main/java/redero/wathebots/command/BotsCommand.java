@@ -323,6 +323,19 @@ public final class BotsCommand {
             shown++;
         }
         if (filterName != null) sb.insert(0, "filter=" + filterName + ", ");
+        BotRegistry reg = BotRegistry.get();
+        BotController targetBot = (filterName != null && reg != null) ? reg.byName(filterName) : null;
+        java.util.List<String> sessionLines = redero.wathebots.speech.DialogueSession.formatSessionsForBot(
+                targetBot != null ? targetBot.bot.getUuid() : null);
+        if (!sessionLines.isEmpty()) {
+            sb.append("--- Active DialogueSessions ---\n");
+            for (String line : sessionLines) sb.append(line).append('\n');
+        }
+        if (targetBot != null) {
+            String liveDigest = redero.wathebots.speech.MemoryDigest.build(targetBot, null, "", now);
+            sb.append("--- Live MemoryDigest (").append(targetBot.name).append(") ---\n")
+              .append(liveDigest.isEmpty() ? "(empty)" : liveDigest).append('\n');
+        }
         context.getSource().sendFeedback(() -> Text.literal(sb.toString()), false);
         return shown;
     }
