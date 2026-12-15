@@ -80,6 +80,9 @@ public class BotController {
     private int nextLobbyLookTick;
     private int reboardTicks;
     private Vec3d reboardTarget;
+    private int lobbyRepathTicks;
+    private Vec3d lobbyProgressAnchor;
+    private int lobbyStuckRetries;
 
     // Long-term activity goal state
     private ActivityGoal activityGoal = ActivityGoal.VISIT_CAR;
@@ -253,6 +256,7 @@ public class BotController {
 
     public void onGameStop() {
         this.phase = BotPhase.ENDED;
+        if (bot.isSleeping()) bot.wakeUp();
         if (this.behavior != null) {
             this.behavior.onStop(this);
             this.behavior = null;
@@ -275,6 +279,9 @@ public class BotController {
         this.pauseTicks = 0;
         this.reboardTicks = 0;
         this.reboardTarget = null;
+        this.lobbyRepathTicks = 0;
+        this.lobbyProgressAnchor = null;
+        this.lobbyStuckRetries = 0;
         this.activityGoal = ActivityGoal.VISIT_CAR;
         this.targetSeat = null;
         this.targetTaskPos = null;
@@ -294,6 +301,7 @@ public class BotController {
         this.navGoal = null;
         this.buriedSamples = 0;
         AsyncPathfinder.cancel(bot.getUuid());
+        if (bot.isSleeping()) bot.wakeUp();
         if (bot.hasVehicle()) bot.stopRiding();
         this.nextLobbyLookTick = age + 40 + random.nextInt(80);
     }
@@ -319,26 +327,62 @@ public class BotController {
     }
 
     private void tickLobby() {
-        // After a round ends, WATHE returns players to spawnPos (outside readyArea).
-        // Automatically walk/re-board into readyArea so the next round can start seamlessly.
+        // After a round ends (or on initial spawn), WATHE places players outside readyArea.
+        // Use LobbyNavigator multi-step A* (respecting no-jump stair/door geometry) to walk aboard cleanly.
         if (BotConfig.get().autoReboardLobby) {
             try {
-                Box ready = MapVariablesWorldComponent.KEY.get(bot.getServerWorld()).getReadyArea();
+                ServerWorld world = bot.getServerWorld();
+                Box ready = MapVariablesWorldComponent.KEY.get(world).getReadyArea();
                 if (ready != null && (ready.maxX - ready.minX) > 2 && !ready.contains(bot.getPos())) {
-                    if (reboardTarget == null || !ready.contains(reboardTarget)) {
-                        double x = ready.getCenter().x + (random.nextDouble() - 0.5) * 6.0;
-                        double z = ready.getCenter().z + (random.nextDouble() - 0.5) * Math.max(1.0, (ready.maxZ - ready.minZ) - 2.0);
-                        reboardTarget = new Vec3d(x, ready.minY + 1.0, z);
-                        steering.setTarget(reboardTarget, true);
-                    }
+                    boolean needPlan = (reboardTarget == null || !ready.contains(reboardTarget));
                     reboardTicks++;
-                    // Fallback: if blocked by a closed lobby railing/wall for too long, step aboard
-                    if (reboardTicks > 20 * 18) {
-                        bot.teleport(bot.getServerWorld(),
-                                reboardTarget.x, reboardTarget.y, reboardTarget.z,
-                                bot.getYaw(), bot.getPitch());
+                    lobbyRepathTicks++;
+
+                    // Detect stall along lobby route every 40 ticks and recalculate a fresh multi-step path
+                    if (lobbyProgressAnchor == null) {
+                        lobbyProgressAnchor = bot.getPos();
+                    } else if (lobbyRepathTicks >= 40) {
+                        double movedSq = bot.getPos().squaredDistanceTo(lobbyProgressAnchor);
+                        lobbyProgressAnchor = bot.getPos();
+                        lobbyRepathTicks = 0;
+                        if (movedSq < 0.75 * 0.75 || !steering.hasWaypoints()) {
+                            needPlan = true;
+                            lobbyStuckRetries++;
+                        }
+                    }
+
+                    if (needPlan) {
+                        var lobbyNav = redero.wathebots.nav.LobbyNavigator.getOrBuild(world, bot.getBlockPos(), ready);
+                        BlockPos goalCell = lobbyNav != null
+                                ? lobbyNav.pickReadyStandSpot(world, ready, random)
+                                : null;
+                        if (goalCell != null) {
+                            reboardTarget = new Vec3d(goalCell.getX() + 0.5, goalCell.getY(), goalCell.getZ() + 0.5);
+                            var path = lobbyNav.computePath(world, bot.getBlockPos(), goalCell);
+                            // Walk smoothly through stairs/doors without sprint-bouncing into corners
+                            steering.setTarget(reboardTarget, false);
+                            if (!path.isEmpty()) {
+                                steering.setWaypoints(path);
+                            }
+                        } else {
+                            double x = ready.getCenter().x + (random.nextDouble() - 0.5) * 6.0;
+                            double z = ready.getCenter().z + (random.nextDouble() - 0.5) * Math.max(1.0, (ready.maxZ - ready.minZ) - 2.0);
+                            reboardTarget = new Vec3d(x, ready.minY + 1.0, z);
+                            steering.setTarget(reboardTarget, false);
+                        }
+                    }
+
+                    // Last-resort safety fallback only after 30s or repeated unreachable barriers
+                    if (reboardTicks > 20 * 30 || lobbyStuckRetries >= 5) {
+                        if (reboardTarget != null) {
+                            bot.teleport(world, reboardTarget.x, reboardTarget.y, reboardTarget.z,
+                                    bot.getYaw(), bot.getPitch());
+                        }
                         steering.stop();
                         reboardTicks = 0;
+                        lobbyRepathTicks = 0;
+                        lobbyStuckRetries = 0;
+                        lobbyProgressAnchor = null;
                         return;
                     }
                     steering.tick();
@@ -347,6 +391,9 @@ public class BotController {
                 if (reboardTicks > 0 || reboardTarget != null) {
                     reboardTicks = 0;
                     reboardTarget = null;
+                    lobbyRepathTicks = 0;
+                    lobbyStuckRetries = 0;
+                    lobbyProgressAnchor = null;
                     steering.stop();
                 }
             } catch (Exception ignored) {}
@@ -656,14 +703,20 @@ public class BotController {
             }
             case SLEEP -> {
                 if (bot.isSleeping()) {
+                    steering.holdStill();
+                    // Guard against detached sleeping pose (if displaced > 1.6 blk from sleeping bed, wake cleanly)
+                    boolean onBed = bot.getSleepingPosition()
+                            .map(sp -> bot.squaredDistanceTo(sp.toCenterPos()) <= 1.6 * 1.6)
+                            .orElse(false);
                     goalTimerTicks--;
                     boolean stillNeedsSleep = false;
                     try {
                         stillNeedsSleep = PlayerMoodComponent.KEY.get(bot).tasks.containsKey(PlayerMoodComponent.Task.SLEEP);
                     } catch (Exception ignored) {}
-                    if (goalTimerTicks <= 0 || !stillNeedsSleep) {
+                    if (!onBed || goalTimerTicks <= 0 || !stillNeedsSleep) {
                         bot.wakeUp();
                         targetTaskPos = null;
+                        pauseTicks = 10;
                         pickNextActivityGoal();
                     }
                     return;
@@ -677,19 +730,25 @@ public class BotController {
                     }
                     if (bed.isPresent()) {
                         targetTaskPos = bed.get();
-                        moveTo(targetTaskPos.toCenterPos(), false);
+                        // Path to a clear walkable stand cell beside the bed (never into the bed's hitbox!)
+                        BlockPos stand = NavTargets.findAdjacentBedStand(bot.getServerWorld(), targetTaskPos)
+                                .orElse(targetTaskPos);
+                        moveTo(new Vec3d(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5), false);
                     } else {
                         activityGoal = ActivityGoal.VISIT_CAR;
                     }
                     return;
                 }
-                if (bot.squaredDistanceTo(targetTaskPos.toCenterPos()) <= 2.8 * 2.8) {
+                if (bot.squaredDistanceTo(targetTaskPos.toCenterPos()) <= 2.35 * 2.35
+                        && NavTargets.hasClearBlockSight(bot.getServerWorld(), bot, targetTaskPos)) {
                     steering.stop();
+                    bot.setVelocity(0.0, bot.getVelocity().y, 0.0);
+                    bot.velocityModified = true;
                     steering.face(targetTaskPos.toCenterPos());
                     NavTargets.interactBlock(bot, targetTaskPos);
                     if (bot.isSleeping()) {
                         goalTimerTicks = 240; // up to 12s nap
-                        memory.addClue("SLEEP", name, "x=" + bot.getBlockX(),
+                        memory.addClue("SLEEP", name, currentAreaName(),
                                 bot.getServerWorld().getTime(), 0.7f);
                     } else {
                         targetTaskPos = null;
@@ -698,6 +757,21 @@ public class BotController {
                     return;
                 }
                 if (steering.tick()) {
+                    // One final reach attempt after arriving at the adjacent stand cell
+                    if (bot.squaredDistanceTo(targetTaskPos.toCenterPos()) <= 2.6 * 2.6
+                            && NavTargets.hasClearBlockSight(bot.getServerWorld(), bot, targetTaskPos)) {
+                        steering.stop();
+                        bot.setVelocity(0.0, bot.getVelocity().y, 0.0);
+                        bot.velocityModified = true;
+                        steering.face(targetTaskPos.toCenterPos());
+                        NavTargets.interactBlock(bot, targetTaskPos);
+                        if (bot.isSleeping()) {
+                            goalTimerTicks = 240;
+                            memory.addClue("SLEEP", name, currentAreaName(),
+                                    bot.getServerWorld().getTime(), 0.7f);
+                            return;
+                        }
+                    }
                     targetTaskPos = null;
                     pickNextActivityGoal();
                 }
@@ -839,6 +913,7 @@ public class BotController {
         if (grid == null || !grid.isComplete()) return false;
         TrainNavGrid.RoofRoute route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
         if (route == null) return false;
+        if (bot.isSleeping()) bot.wakeUp();
         if (bot.hasVehicle()) bot.stopRiding();
         steering.clearPendingDoorClose();
         seated = false;
@@ -1185,6 +1260,7 @@ public class BotController {
 
     /** Debug/command hook: force this bot to path immediately to {@code goal}. */
     public void forceGoto(Vec3d goal, boolean allowRoof) {
+        if (bot.isSleeping()) bot.wakeUp();
         if (bot.hasVehicle()) bot.stopRiding();
         steering.clearPendingDoorClose();
         seated = false;
@@ -1307,6 +1383,7 @@ public class BotController {
     }
 
     public void moveTo(Vec3d goal, boolean allowSprint) {
+        if (bot.isSleeping()) bot.wakeUp();
         BlockPos goalPos = BlockPos.ofFloored(goal);
         long now = bot.getServerWorld().getTime();
         if (isGoalBlacklisted(goalPos, now)) {
@@ -1316,7 +1393,12 @@ public class BotController {
         steering.setTarget(goal, allowSprint);
         navGoal = null;
         TrainNavGrid grid = NavGridManager.get();
-        if (grid == null || bot.squaredDistanceTo(goal) < 14.0 * 14.0) return; // short hop: direct steering suffices
+        if (grid == null) return;
+        // Only skip A* on very short unobstructed hops so nearby cabin doors/beds always route cleanly
+        if (bot.squaredDistanceTo(goal) < 5.5 * 5.5
+                && NavTargets.hasClearBlockSight(bot.getServerWorld(), bot, goalPos)) {
+            return;
+        }
         navGoal = AsyncPathfinder.request(bot.getUuid(), grid,
                 BlockPos.ofFloored(bot.getPos()), goalPos,
                 collectKeyNames(), doorsUnlockable(), canUseRoof());
@@ -1415,6 +1497,10 @@ public class BotController {
      * it somewhere breathable instead of waiting for Carpet to disconnect the corpse.
      */
     private void tickUnburyGuard() {
+        if (bot.isSleeping() || bot.hasVehicle()) {
+            buriedSamples = 0;
+            return;
+        }
         if (++unburyCounter < 10) return;
         unburyCounter = 0;
         ServerWorld world = bot.getServerWorld();
@@ -1446,6 +1532,7 @@ public class BotController {
     private void emergencyUnbury() {
         ServerWorld world = bot.getServerWorld();
         LOGGER.warn("[wathebots] {} buried at {} — un-burying", name, BlockPos.ofFloored(bot.getEyePos()));
+        if (bot.isSleeping()) bot.wakeUp();
         if (bot.hasVehicle()) bot.stopRiding();
         steering.stop();
         navGoal = null;
@@ -1797,6 +1884,8 @@ public class BotController {
      */
     private void guardAgainstWallSuffocation() {
         if (roofPhase != RoofPhase.NONE) return; // roof state machine intentionally steps on narrow ledges
+        // Never rescue/teleport a bot that is legitimately sleeping in a bed or seated on a SeatEntity!
+        if (bot.isSleeping() || bot.hasVehicle()) return;
         ServerWorld world = bot.getServerWorld();
         long now = world.getTime();
 

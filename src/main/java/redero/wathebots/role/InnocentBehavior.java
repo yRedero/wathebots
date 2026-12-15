@@ -49,6 +49,8 @@ public class InnocentBehavior implements RoleBehavior {
         // 1. Flee from a visible knife holder & shout a witness report
         Optional<ServerPlayerEntity> threat = ctx.memory.nearestVisibleKnifeHolder(bot);
         if (threat.isPresent() && threat.get().distanceTo(bot) < fleeDist) {
+            if (bot.isSleeping()) bot.wakeUp();
+            if (bot.hasVehicle()) bot.stopRiding();
             ServerPlayerEntity killer = threat.get();
             inspectingBody = null;
             bodyLookTicks = 0;

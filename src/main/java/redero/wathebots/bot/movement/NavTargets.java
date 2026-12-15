@@ -255,6 +255,31 @@ public final class NavTargets {
     }
 
     /**
+     * Find a clear walkable floor cell immediately adjacent to the bed at {@code headPos}
+     * (checking neighbors of both head and foot halves) so bots path cleanly beside the bed
+     * instead of colliding into the bed block itself.
+     */
+    public static Optional<BlockPos> findAdjacentBedStand(ServerWorld world, BlockPos headPos) {
+        if (world == null || headPos == null || !world.isChunkLoaded(headPos)) return Optional.empty();
+        BlockState st = world.getBlockState(headPos);
+        BlockPos footPos = (st.getBlock() instanceof TrimmedBedBlock)
+                ? headPos.offset(st.get(TrimmedBedBlock.FACING).getOpposite())
+                : headPos;
+        for (BlockPos anchor : new BlockPos[]{headPos, footPos}) {
+            for (Direction dir : Direction.Type.HORIZONTAL) {
+                BlockPos cand = anchor.offset(dir);
+                if (cand.equals(headPos) || cand.equals(footPos)) continue;
+                if (!world.isChunkLoaded(cand)) continue;
+                if (world.getBlockState(cand).getBlock() instanceof TrimmedBedBlock) continue;
+                if (!redero.wathebots.nav.TrainNavGrid.isCellCenterClear(world, cand)) continue;
+                if (world.getBlockState(cand.down()).getCollisionShape(world, cand.down()).isEmpty()) continue;
+                return Optional.of(cand);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Find an unoccupied {@link TrimmedBedBlock} near {@code origin}.
      */
     public static Optional<BlockPos> findNearbyBed(ServerWorld world, BlockPos origin, int radius) {
