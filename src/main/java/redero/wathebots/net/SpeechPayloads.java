@@ -163,8 +163,8 @@ public final class SpeechPayloads {
         }
     }
 
-    /** C2S: local STT transcript sent from a player's client to nearby bots. */
-    public record PlayerSpeechPayload(String transcript, boolean isWhisper) implements CustomPayload {
+    /** C2S: local STT transcript + Whisper confidence [0..1] sent from a player's client to nearby bots. */
+    public record PlayerSpeechPayload(String transcript, boolean isWhisper, float confidence) implements CustomPayload {
         public static final Id<PlayerSpeechPayload> ID =
                 new Id<>(Identifier.of(WatheBots.MOD_ID, "player_speech"));
 
@@ -172,6 +172,7 @@ public final class SpeechPayloads {
                 PacketCodec.tuple(
                         PacketCodecs.STRING, PlayerSpeechPayload::transcript,
                         PacketCodecs.BOOL, PlayerSpeechPayload::isWhisper,
+                        PacketCodecs.FLOAT, PlayerSpeechPayload::confidence,
                         PlayerSpeechPayload::new);
 
         @Override
@@ -181,17 +182,18 @@ public final class SpeechPayloads {
     }
 
     /**
-     * S2C (P5b F.4): the living roster as a comma-separated name list. Clients feed it
-     * to Whisper as an {@code initial_prompt} so mishearings of bot names are cut at
-     * the source; refreshed on join and at every round start.
+     * S2C (P5b F.4 / P5c): the living roster as a comma-separated name list plus server speech
+     * language (e.g. {@code "en"}, {@code "de"}). Clients feed both to Whisper so bot names and
+     * spoken language lock at the source; refreshed on join and at every round start.
      */
-    public record SpeechRosterPayload(String namesCsv) implements CustomPayload {
+    public record SpeechRosterPayload(String namesCsv, String language) implements CustomPayload {
         public static final Id<SpeechRosterPayload> ID =
                 new Id<>(Identifier.of(WatheBots.MOD_ID, "speech_roster"));
 
         public static final PacketCodec<RegistryByteBuf, SpeechRosterPayload> CODEC =
                 PacketCodec.tuple(
                         PacketCodecs.STRING, SpeechRosterPayload::namesCsv,
+                        PacketCodecs.STRING, SpeechRosterPayload::language,
                         SpeechRosterPayload::new);
 
         @Override
@@ -237,7 +239,8 @@ public final class SpeechPayloads {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(PlayerSpeechPayload.ID, (payload, ctx) -> {
-            redero.wathebots.speech.SpeechNlu.onPlayerSpeech(ctx.player(), payload.transcript(), payload.isWhisper());
+            redero.wathebots.speech.SpeechNlu.onPlayerSpeech(
+                    ctx.player(), payload.transcript(), payload.isWhisper(), payload.confidence());
         });
 
         // P5b F.4: hand every joining client the roster for Whisper initial_prompt biasing.
@@ -257,11 +260,13 @@ public final class SpeechPayloads {
         return sb.toString();
     }
 
-    /** Push the current roster to one player (join) or everyone (round start). */
+    /** Push the current roster + configured speech language to one player (join) or everyone (round start). */
     public static void pushRoster(ServerPlayerEntity target) {
         if (target == null || target.networkHandler == null) return;
         if (!ServerPlayNetworking.canSend(target, SpeechRosterPayload.ID)) return;
-        ServerPlayNetworking.send(target, new SpeechRosterPayload(rosterCsv(target.getServer())));
+        String lang = redero.wathebots.config.BotConfig.get().speechLanguage;
+        if (lang == null || lang.isBlank()) lang = "en";
+        ServerPlayNetworking.send(target, new SpeechRosterPayload(rosterCsv(target.getServer()), lang));
     }
 
     public static void broadcastRoster(MinecraftServer server) {

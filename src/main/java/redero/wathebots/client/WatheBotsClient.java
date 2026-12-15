@@ -94,6 +94,10 @@ public class WatheBotsClient implements ClientModInitializer {
         ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.BotUtterancePayload.ID, (utterance, ctx) -> {
             ClientTtsPlayer.speak(ctx.client(), utterance);
             ctx.client().execute(() -> {
+                if (ctx.client().player != null
+                        && ctx.client().player.squaredDistanceTo(utterance.x(), utterance.y(), utterance.z()) <= 14.0 * 14.0) {
+                    ClientSttCapture.recordBotUtterance(utterance.text());
+                }
                 ClientVoiceConfig c = ClientVoiceConfig.get();
                 if (c.showPhraseHud && c.phraseHudShowBots) {
                     PhraseHudRenderer.pushBotUtterance(utterance.speakerName(), utterance.text(), utterance.tone());
@@ -109,10 +113,10 @@ public class WatheBotsClient implements ClientModInitializer {
             });
         });
 
-        // 3. P5b F.4: roster push — feeds Whisper initial_prompt so bot names transcribe correctly
+        // 3. P5b F.4 / P5c: roster + language push — feeds Whisper initial_prompt & language lock
         ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.SpeechRosterPayload.ID, (roster, ctx) -> {
-            ClientSttCapture.setRoster(roster.namesCsv());
-            LOGGER.debug("[wathebots-client] roster: {}", roster.namesCsv());
+            ClientSttCapture.setRoster(roster.namesCsv(), roster.language());
+            LOGGER.debug("[wathebots-client] roster (lang={}): {}", roster.language(), roster.namesCsv());
         });
 
         // 3b. Item 8: /wathebots hudtest S2C trigger (works from client chat or RCON without shadowing /wathebots)

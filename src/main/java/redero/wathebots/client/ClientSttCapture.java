@@ -1,6 +1,8 @@
 package redero.wathebots.client;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.MinecraftClient;
@@ -26,6 +28,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -55,7 +61,13 @@ public final class ClientSttCapture {
     private static final int MAX_SECONDS = 8;
     private static final int MAX_BYTES = SAMPLE_RATE * 2 * MAX_SECONDS;
     private static final int MIN_BYTES = SAMPLE_RATE * 2 / 3; // ~0.33s minimum
-    private static final long SVC_SILENCE_FLUSH_MS = 650L;
+    /** Silence gap (ms) after the last Simple Voice Chat frame before flushing (P5c: 850 ms avoids mid-sentence chops). */
+    private static final long SVC_SILENCE_FLUSH_MS = 850L;
+    /** Leading & trailing silence padding (ms) so whisper.cpp never clips edge phonemes. */
+    private static final int EDGE_PAD_MS = 200;
+    /** Window (ms) in which recent nearby bot TTS lines are checked for speaker/headset echo bleed. */
+    private static final long ECHO_WINDOW_MS = 5500L;
+    private static final int ECHO_RING_CAP = 8;
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3))
@@ -78,17 +90,21 @@ public final class ClientSttCapture {
     private static final ByteArrayOutputStream SVC_PCM = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
     private static volatile long svcLastFrameMs = 0L;
 
-    /** P5b F.4: roster CSV pushed by the server (SpeechRosterPayload) for prompt biasing. */
+    /** P5b F.4 / P5c: roster CSV & server language pushed via SpeechRosterPayload. */
     private static volatile String rosterNames = "";
+    private static volatile String rosterLanguage = "en";
     /** Rolling chunk RMS updated while recording (either SVC or standalone) for the live HUD meter. */
     private static volatile float liveRms = 0f;
     /** Tracks whether the HUD status slot currently holds our Listening bar so we clear only that. */
     private static volatile boolean showingListeningBar = false;
+    /** P5c: recent nearby bot TTS utterances for speaker/headset echo-bleed rejection. */
+    private record RecentBotLine(String normalized, Set<String> words, long atMs) {}
+    private static final Deque<RecentBotLine> RECENT_BOT_LINES = new ArrayDeque<>(ECHO_RING_CAP);
 
     /** Fixed WATHE vocabulary appended to every prompt (names come from the roster push). */
     private static final String WATHE_TERMS =
-            "crowbar, vigilante, knife, poison, scorpion, body bag, dining car, bar car, "
-                    + "cabins, gangway, roof, lounge, killer, innocent, revolver";
+            "crowbar, vigilante, knife, poison, poisoned, scorpion, body bag, blackout, psycho, bat, "
+                    + "dining car, bar car, cabins, cargo, lobby, gangway, roof, lounge, killer, innocent, revolver";
 
     /** Common Whisper silence hallucinations filtered out before sending to bots. */
     private static final Set<String> HALLUCINATIONS = Set.of(
@@ -102,7 +118,33 @@ public final class ClientSttCapture {
 
     /** Called from the SpeechRosterPayload receiver on join / round start. */
     public static void setRoster(String namesCsv) {
+        setRoster(namesCsv, "en");
+    }
+
+    /** Called from the SpeechRosterPayload receiver on join / round start (P5c: includes language). */
+    public static void setRoster(String namesCsv, String language) {
         rosterNames = namesCsv == null ? "" : namesCsv;
+        rosterLanguage = (language == null || language.isBlank()) ? "en" : language.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * P5c: remember a nearby bot utterance played over TTS so speaker/headset bleed
+     * picked up by Simple Voice Chat isn't echoed back as player speech.
+     */
+    public static void recordBotUtterance(String text) {
+        if (text == null || text.isBlank()) return;
+        String norm = normalizeForEcho(text);
+        if (norm.isEmpty()) return;
+        Set<String> words = wordSet(norm);
+        if (words.size() < 2) return;
+        long now = System.currentTimeMillis();
+        synchronized (RECENT_BOT_LINES) {
+            pruneEchoLocked(now);
+            RECENT_BOT_LINES.addLast(new RecentBotLine(norm, words, now));
+            while (RECENT_BOT_LINES.size() > ECHO_RING_CAP) {
+                RECENT_BOT_LINES.removeFirst();
+            }
+        }
     }
 
     /** Called by {@link WatheBotsVoicechatPlugin} on SVC connect/disconnect. */
@@ -123,6 +165,9 @@ public final class ClientSttCapture {
         RECORDING.set(false);
         WHISPER_HINT.set(false);
         clearSvcBuffer();
+        synchronized (RECENT_BOT_LINES) {
+            RECENT_BOT_LINES.clear();
+        }
         liveRms = 0f;
         showingListeningBar = false;
     }
@@ -292,7 +337,8 @@ public final class ClientSttCapture {
                 return;
             }
             showStatusHud(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
-            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio, WHISPER_HINT.get(), false);
+            byte[] conditioned = normalizeAndPadPcm(audio);
+            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(conditioned, SAMPLE_RATE), audio, WHISPER_HINT.get(), false);
         });
     }
 
@@ -303,7 +349,10 @@ public final class ClientSttCapture {
     private static void submitAudioForTranscription(byte[] audio, boolean explicitWhisper, boolean fromSvc) {
         if (audio == null || audio.length < MIN_BYTES) return;
         showStatusHud(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
-        EXEC.submit(() -> transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio, explicitWhisper, fromSvc));
+        EXEC.submit(() -> {
+            byte[] conditioned = normalizeAndPadPcm(audio);
+            transcribeAndSend(ClientVoiceConfig.get(), wrapWav(conditioned, SAMPLE_RATE), audio, explicitWhisper, fromSvc);
+        });
     }
 
     /**
@@ -399,21 +448,143 @@ public final class ClientSttCapture {
         return ":8178";
     }
 
-    private static String extractTranscript(String rawBody) {
-        if (rawBody == null) return "";
+    private record TranscriptResult(String text, float confidence, boolean allNoSpeech) {}
+
+    /**
+     * P5c: parse Whisper {@code verbose_json} (extracting text + segment {@code avg_logprob}
+     * confidence and {@code no_speech_prob}), falling back gracefully to plain {@code json} or text.
+     */
+    private static TranscriptResult parseTranscript(String rawBody) {
+        if (rawBody == null) return new TranscriptResult("", 0f, true);
         String trimmed = rawBody.trim();
-        if (trimmed.isEmpty()) return "";
+        if (trimmed.isEmpty()) return new TranscriptResult("", 0f, true);
         if (trimmed.startsWith("{")) {
             try {
                 JsonObject root = GSON.fromJson(trimmed, JsonObject.class);
-                if (root != null && root.has("text") && !root.get("text").isJsonNull()) {
-                    return root.get("text").getAsString().trim();
+                if (root != null) {
+                    String text = (root.has("text") && !root.get("text").isJsonNull())
+                            ? root.get("text").getAsString().trim()
+                            : "";
+                    float confidence = 0.85f;
+                    boolean allNoSpeech = false;
+                    if (root.has("segments") && root.get("segments").isJsonArray()) {
+                        JsonArray segs = root.getAsJsonArray("segments");
+                        double logprobSum = 0.0;
+                        int logprobCount = 0;
+                        int segCount = 0;
+                        int highNoSpeech = 0;
+                        for (JsonElement el : segs) {
+                            if (!el.isJsonObject()) continue;
+                            JsonObject seg = el.getAsJsonObject();
+                            segCount++;
+                            double nsp = (seg.has("no_speech_prob") && !seg.get("no_speech_prob").isJsonNull())
+                                    ? seg.get("no_speech_prob").getAsDouble() : 0.0;
+                            if (nsp >= 0.85) highNoSpeech++;
+                            if (seg.has("avg_logprob") && !seg.get("avg_logprob").isJsonNull()) {
+                                logprobSum += seg.get("avg_logprob").getAsDouble();
+                                logprobCount++;
+                            }
+                        }
+                        if (segCount > 0 && highNoSpeech == segCount) {
+                            allNoSpeech = true;
+                        }
+                        if (logprobCount > 0) {
+                            double meanLp = logprobSum / logprobCount;
+                            confidence = (float) Math.max(0.0, Math.min(1.0, Math.exp(meanLp)));
+                        }
+                    }
+                    return new TranscriptResult(text, confidence, allNoSpeech);
                 }
             } catch (Exception ignored) {
                 // Fall through to plain-text handling
             }
         }
-        return trimmed;
+        return new TranscriptResult(trimmed, 0.85f, false);
+    }
+
+    /**
+     * P5c: DC-offset removal + gentle peak normalization (capped at 4x gain so quiet mics
+     * transcribe cleanly without amplifying silent noise floor) + 200 ms leading &amp; trailing
+     * silence padding so whisper.cpp never clips edge phonemes.
+     */
+    private static byte[] normalizeAndPadPcm(byte[] rawPcm) {
+        if (rawPcm == null || rawPcm.length < 2) return rawPcm == null ? new byte[0] : rawPcm;
+        int n = rawPcm.length / 2;
+        short[] samples = new short[n];
+        ByteBuffer in = ByteBuffer.wrap(rawPcm, 0, n * 2).order(ByteOrder.LITTLE_ENDIAN);
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            short s = in.getShort();
+            samples[i] = s;
+            sum += s;
+        }
+        double mean = sum / n;
+        double sumSq = 0.0;
+        double peak = 0.0;
+        for (int i = 0; i < n; i++) {
+            double centered = (samples[i] - mean) / 32768.0;
+            sumSq += centered * centered;
+            double abs = Math.abs(centered);
+            if (abs > peak) peak = abs;
+        }
+        double rms = Math.sqrt(sumSq / n);
+        double gain = 1.0;
+        if (rms > 0.004 && peak > 0.005 && peak < 0.70) {
+            gain = Math.min(4.0, 0.70 / peak);
+        }
+        int padSamples = (SAMPLE_RATE * EDGE_PAD_MS) / 1000;
+        int totalSamples = n + padSamples * 2;
+        byte[] outBytes = new byte[totalSamples * 2];
+        ByteBuffer out = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN);
+        out.position(padSamples * 2);
+        for (int i = 0; i < n; i++) {
+            double scaled = (samples[i] - mean) * gain;
+            int clamped = (int) Math.round(Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, scaled)));
+            out.putShort((short) clamped);
+        }
+        return outBytes;
+    }
+
+    private static String normalizeForEcho(String text) {
+        return text.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9\\u00c0-\\u024f\\s]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private static Set<String> wordSet(String normalized) {
+        if (normalized.isEmpty()) return Set.of();
+        return new HashSet<>(Arrays.asList(normalized.split(" ")));
+    }
+
+    private static void pruneEchoLocked(long nowMs) {
+        while (!RECENT_BOT_LINES.isEmpty() && nowMs - RECENT_BOT_LINES.peekFirst().atMs() > ECHO_WINDOW_MS) {
+            RECENT_BOT_LINES.removeFirst();
+        }
+    }
+
+    /** True if {@code transcript} looks like speaker/headset bleed of a bot line played within 5.5 s. */
+    private static boolean isEchoBleed(String transcript) {
+        String norm = normalizeForEcho(transcript);
+        if (norm.isEmpty()) return false;
+        Set<String> words = wordSet(norm);
+        if (words.size() < 2) return false;
+        long now = System.currentTimeMillis();
+        synchronized (RECENT_BOT_LINES) {
+            pruneEchoLocked(now);
+            for (RecentBotLine line : RECENT_BOT_LINES) {
+                if (words.size() >= 4 && line.normalized().contains(norm)) return true;
+                int inter = 0;
+                for (String w : words) {
+                    if (line.words().contains(w)) inter++;
+                }
+                int union = words.size() + line.words().size() - inter;
+                if (union > 0 && ((double) inter / union) >= 0.72) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes, byte[] rawPcm,
@@ -421,8 +592,18 @@ public final class ClientSttCapture {
         try {
             String boundary = "----WatheBotsBoundary" + System.nanoTime();
             ByteArrayOutputStream body = new ByteArrayOutputStream();
-            // Request JSON response explicitly (whisper.cpp /inference & OpenAI-compat both honor response_format=json)
-            writeFormField(body, boundary, "response_format", "json");
+            // P5c: verbose_json returns per-segment avg_logprob & no_speech_prob; deterministic low-temp decoding
+            writeFormField(body, boundary, "response_format", "verbose_json");
+            String lang = rosterLanguage;
+            if (lang != null && !lang.isBlank()) {
+                writeFormField(body, boundary, "language", lang);
+            }
+            writeFormField(body, boundary, "temperature", "0.0");
+            writeFormField(body, boundary, "temperature_inc", "0.2");
+            writeFormField(body, boundary, "no_speech_thold", "0.6");
+            writeFormField(body, boundary, "entropy_thold", "2.4");
+            writeFormField(body, boundary, "logprob_thold", "-1.0");
+            writeFormField(body, boundary, "condition_on_previous_text", "false");
             String prompt = buildPrompt();
             if (!prompt.isEmpty()) {
                 writeFormField(body, boundary, "initial_prompt", prompt);
@@ -449,8 +630,9 @@ public final class ClientSttCapture {
                         .formatted(Formatting.RED));
                 return;
             }
-            String text = extractTranscript(resp.body());
-            if (isHallucination(text)) {
+            TranscriptResult tr = parseTranscript(resp.body());
+            String text = tr.text();
+            if (tr.allNoSpeech() || isHallucination(text)) {
                 if (!fromSvc) {
                     showStatusHud(Text.literal("Nothing heard").formatted(Formatting.GRAY));
                 } else {
@@ -458,18 +640,24 @@ public final class ClientSttCapture {
                 }
                 return;
             }
+            if (fromSvc && isEchoBleed(text)) {
+                LOGGER.debug("[wathebots-stt] discarded TTS echo bleed: \"{}\"", text);
+                clearStatusHud();
+                return;
+            }
             boolean whisper = explicitWhisper
                     || (cfg.sttAutoWhisperByRms && meanRms(rawPcm) < 0.035f);
+            float confidence = tr.confidence();
 
-            LOGGER.info("[wathebots-stt] transcribed ({}, whisper={}): \"{}\"",
-                    fromSvc ? "svc" : "ptt", whisper, text);
+            LOGGER.info("[wathebots-stt] transcribed ({}, whisper={}, conf={}, lang={}): \"{}\"",
+                    fromSvc ? "svc" : "ptt", whisper, String.format(Locale.ROOT, "%.2f", confidence), lang, text);
             showRecognizedFeedback(cfg, text, whisper);
 
             MinecraftClient client = MinecraftClient.getInstance();
             if (client != null) {
                 client.execute(() -> {
                     if (ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
-                        ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper));
+                        ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper, confidence));
                     }
                 });
             }

@@ -377,6 +377,13 @@ public final class PhraseBank {
                 new Entry("Hey. Breathe. We're both still on the manifest.", 2),
                 new Entry("Hello. Sleep well? No? Same.", 2));
 
+        put("MUMBLED_CLARIFY",
+                new Entry("Wait, what was that? Train's loud.", 3),
+                new Entry("Say that again — didn't catch it over the engine.", 3),
+                new Entry("Huh? Speak up a bit.", 2),
+                new Entry("Didn't quite catch that. One more time?", 2),
+                new Entry("You broke up a little. What did you say?", 2));
+
         put("CONVERSATION_SHRUG",
                 new Entry("Hm? Yeah... maybe.", 3),
                 new Entry("Right. Right, exactly.", 2),

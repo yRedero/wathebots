@@ -106,11 +106,23 @@ public final class SpeechNlu {
         });
     }
 
+    /** P5c: STT transcripts below this Whisper confidence ask for clarification instead of polluting memory. */
+    private static final float LOW_CONFIDENCE_THRESHOLD = 0.35f;
+
     public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper) {
-        onPlayerSpeech(speaker, rawTranscript, isWhisper, Source.STT);
+        onPlayerSpeech(speaker, rawTranscript, isWhisper, Source.STT, 1.0f);
+    }
+
+    public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper, float confidence) {
+        onPlayerSpeech(speaker, rawTranscript, isWhisper, Source.STT, confidence);
     }
 
     public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper, Source source) {
+        onPlayerSpeech(speaker, rawTranscript, isWhisper, source, 1.0f);
+    }
+
+    public static void onPlayerSpeech(ServerPlayerEntity speaker, String rawTranscript, boolean isWhisper,
+                                      Source source, float confidence) {
         if (speaker == null || !speaker.isAlive() || speaker.isSpectator()) return;
         if (rawTranscript == null) return;
         String transcript = rawTranscript.replace('\n', ' ').trim();
@@ -166,6 +178,36 @@ public final class SpeechNlu {
         boolean isGreeting = lower.equals("hi") || lower.startsWith("hi ") || lower.startsWith("hey")
                 || lower.startsWith("hello") || lower.startsWith("yo ");
         boolean isPoisonAlert = isPoisonAlertPhrase(lower);
+
+        // P5c: garbled low-confidence STT asks for clarification on Lane-S without polluting memory
+        if (source == Source.STT
+                && confidence < LOW_CONFIDENCE_THRESHOLD
+                && !isGreeting
+                && !isPoisonAlert
+                && resolved.mentioned().isEmpty()
+                && !listeners.isEmpty()) {
+            BotController clarifier = null;
+            if (resolved.primary() != null) {
+                BotController primaryBot = registry.byUuid(resolved.primary().getUuid());
+                if (primaryBot != null && listeners.contains(primaryBot)) clarifier = primaryBot;
+            }
+            if (clarifier == null) {
+                clarifier = listeners.stream()
+                        .filter(b -> b.bot.squaredDistanceTo(speaker) <= 10.0 * 10.0)
+                        .min(Comparator.comparingDouble(b -> b.bot.squaredDistanceTo(speaker)))
+                        .orElse(null);
+            }
+            if (clarifier != null) {
+                clarifier.steering.face(speaker.getEyePos());
+                SpeechCoordinator.requestSpeech(
+                        clarifier, isWhisper ? "whisper" : "curious", "MUMBLED_CLARIFY", null,
+                        "player speech was unclear over the train noise", transcript, "MUMBLED_CLARIFY",
+                        null, isWhisper ? 8.0f : 14.0f, Priority.P1_CONVERSATIONAL, false);
+            }
+            LOGGER.info("[wathebots] low-confidence STT ({}) from {}: \"{}\" -> clarify",
+                    String.format(Locale.ROOT, "%.2f", confidence), speaker.getName().getString(), transcript);
+            return;
+        }
 
         if (cfg.debugClues) {
             String targetLabel = resolved.primary() != null ? resolved.primary().getName().getString() : "\u2014";
