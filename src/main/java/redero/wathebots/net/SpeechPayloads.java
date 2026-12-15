@@ -89,7 +89,7 @@ public final class SpeechPayloads {
                             buf.writeString(v.tone, 24);
                             buf.writeString(v.clueType, 32);
                             buf.writeString(v.subject, 64);
-                            buf.writeString(v.detail, 128);
+                            buf.writeString(v.detail, 256);
                             buf.writeString(v.recentClues, 256);
                             buf.writeString(v.heardPrompt, 256);
                             buf.writeString(v.language, 16);
@@ -102,7 +102,7 @@ public final class SpeechPayloads {
                                 buf.readString(24),
                                 buf.readString(32),
                                 buf.readString(64),
-                                buf.readString(128),
+                                buf.readString(256),
                                 buf.readString(256),
                                 buf.readString(256),
                                 buf.readString(16)

@@ -498,9 +498,18 @@ public final class SpeechScheduler {
 
     // ------------------------------------------------------------------ fallbacks & helpers
 
-    /** Lane-S shrug so a conversational job is never simply lost (B.1 fallback). */
+    /** Lane-S fallback so a conversational job uses its contextual phraseKey when available, else a shrug. */
     private static void playShrug(SpeechJob job, long now) {
-        String line = PhraseBank.shrug(job.speaker(), job.greeting());
+        String line = null;
+        if (job.phraseKey() != null && !job.phraseKey().isBlank()
+                && !"CONVERSATION_SHRUG".equals(job.phraseKey())) {
+            String area = job.originArea() != null && !job.originArea().isBlank()
+                    ? job.originArea() : job.speaker().currentAreaName();
+            line = PhraseBank.pick(job.speaker(), job.phraseKey(), job.tone(), job.subject(), area);
+        }
+        if (line == null || line.isBlank()) {
+            line = PhraseBank.shrug(job.speaker(), job.greeting());
+        }
         if (line != null && !line.isBlank()) {
             SpeechCoordinator.emitUtterance(job.speaker(), job.tone(), job.maxRange(),
                     job.priority().ordinal(), line, 'C', "SHRUG");
@@ -602,9 +611,9 @@ public final class SpeechScheduler {
         BotController speaker = job.speaker();
         BotConfig cfg = BotConfig.get();
         String personaTag = speaker.personality.summary();
-        String fullDetail = "Area=" + speaker.currentAreaName()
+        String fullDetail = "Location=" + speaker.describeSpatialContext()
                 + (job.detail() == null || job.detail().isBlank() ? "" : " | " + job.detail());
-        if (fullDetail.length() > 128) fullDetail = fullDetail.substring(0, 128);
+        if (fullDetail.length() > 256) fullDetail = fullDetail.substring(0, 256);
         String requestId = UUID.randomUUID().toString();
         return new LlmJobPayload(
                 requestId,

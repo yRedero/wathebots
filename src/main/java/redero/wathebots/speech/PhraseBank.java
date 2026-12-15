@@ -133,6 +133,34 @@ public final class PhraseBank {
                 new Entry("Why is {subject} climbing outside the train?!", 3, null, "accusation"),
                 new Entry("I just saw {subject} out on the exterior ledge!", 2, null, "alert"));
 
+        put("SAW_PSYCHO",
+                new Entry("Run! {subject} snapped — they've got a bat in {area}!", 3, null, "alert"),
+                new Entry("{subject} went psycho in {area}! Somebody shoot them!", 3, null, "alert"),
+                new Entry("Get back! {subject} is swinging a bat around {area}!", 2, null, "alert"));
+
+        put("SELF_POISONED",
+                new Entry("Wait — I feel sick! I think I got poisoned in {area}!", 3, null, "alert"),
+                new Entry("Don't touch anything in {area}, I've been poisoned!", 3, null, "alert"),
+                new Entry("Something in {area} was poisoned — help, I'm not gonna make it!", 2, null, "alert"),
+                new Entry("Ugh... my head's spinning! Stay away from {area}, it's poisoned!", 2, null, "alert"));
+
+        put("PLAYER_POISONED_REPLY",
+                new Entry("Wait, {subject} is poisoned?! Nobody eat or drink in {area}!", 3, null, "alert"),
+                new Entry("Poisoned?! Who was hanging around {area} just now?", 3, null, "alert"),
+                new Entry("Hold on {subject} — what did you touch in {area}? Stay clear of the trays!", 2, null, "alert"),
+                new Entry("Great, a poisoner... everyone stay away from {area}!", 2, null, "alert"));
+
+        put("KILLER_POISON_DEFLECT",
+                new Entry("Wait, really? You didn't touch anything in {area}, did you?", 3, null, "casual"),
+                new Entry("Seriously, {subject}? I barely went near {area} all round.", 2, null, "casual"),
+                new Entry("That's awful — hope it wasn't one of the drinks in {area}.", 2, null, "casual"));
+
+        put("LOCATION_SELF",
+                new Entry("I'm right here in {area}.", 3, null, "casual"),
+                new Entry("Over in {area} right now — why, what's up?", 2, null, "casual"),
+                new Entry("Just hanging around {area}.", 2, null, "casual"),
+                new Entry("In {area} at the moment — keeping an eye out.", 2, null, "casual"));
+
         // ---------------------------------------------------------------- heard sounds (P2 reactions)
 
         put("HEARD_SOUND_LOUD",

@@ -364,7 +364,8 @@ public class BotMemory {
                     other.getUuid(), other.getName().getString(), other.getPos(), now, knife, gun));
             if (gun && !knife) {
                 if (!other.getUuid().equals(knownVigilanteId)) {
-                    addClue("SAW_VIGILANTE", other.getName().getString(), "x=" + other.getBlockX(), now, 0.90f);
+                    addClue("SAW_VIGILANTE", other.getName().getString(),
+                            "in " + describeAreaFor(other.getBlockPos()), now, 0.90f);
                 }
                 knownVigilanteId = other.getUuid();
                 knownVigilanteName = other.getName().getString();
@@ -374,13 +375,15 @@ public class BotMemory {
             }
             if (psycho) {
                 reportSuspicion(other.getUuid(), "saw_psycho", 1.0f, now + SUSPECT_TTL_TICKS);
-                addClue("SAW_PSYCHO", other.getName().getString(), "psycho rampage", now, 1.0f);
+                addClue("SAW_PSYCHO", other.getName().getString(),
+                        "psycho rampage in " + describeAreaFor(other.getBlockPos()), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.85f);
                 adjustTrust(other.getUuid(), -0.80f);
                 cleanSightings.remove(other.getUuid());
             } else if (knife) {
                 reportSuspicion(other.getUuid(), "saw_knife", 1.0f, now + SUSPECT_TTL_TICKS);
-                addClue("SAW_KNIFE", other.getName().getString(), "x=" + other.getBlockX(), now, 1.0f);
+                addClue("SAW_KNIFE", other.getName().getString(),
+                        "in " + describeAreaFor(other.getBlockPos()), now, 1.0f);
                 penalizeCredibility(other.getUuid(), 0.7f);
                 adjustTrust(other.getUuid(), -0.65f);
                 cleanSightings.remove(other.getUuid());
@@ -435,5 +438,24 @@ public class BotMemory {
             }
         }
         nearestUnseenBody = closest;
+    }
+
+    /** Players this bot recently saw near {@code center} (fair observation-only lookup). */
+    public List<Sighting> recentSightingsNear(Vec3d center, double radius, long now, long maxAgeTicks) {
+        if (center == null) return List.of();
+        double rSq = radius * radius;
+        List<Sighting> matches = new ArrayList<>();
+        for (Sighting s : sightings.values()) {
+            if (now - s.tick() > maxAgeTicks) continue;
+            if (s.pos().squaredDistanceTo(center) <= rSq) {
+                matches.add(s);
+            }
+        }
+        return matches;
+    }
+
+    private static String describeAreaFor(net.minecraft.util.math.BlockPos pos) {
+        var grid = redero.wathebots.nav.NavGridManager.get();
+        return grid != null && grid.isComplete() ? grid.describeArea(pos) : "the train";
     }
 }

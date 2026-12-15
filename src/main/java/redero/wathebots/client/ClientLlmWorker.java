@@ -82,6 +82,7 @@ public final class ClientLlmWorker {
                 "You are " + job.speakerName() + ", a real human player in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
                         + "Personality: " + job.personaTag() + ". "
                         + "Speak in language '" + lang + "' — ONE short, casual, natural spoken sentence (6–18 words, like real voice chat). "
+                        + "Stay grounded in your exact 'Location=' from Info — never invent a different car or claim to be somewhere else. "
                         + "NEVER repeat prompt labels like 'Tone:' or 'Context:', NEVER say 'small talk', no quotes, no asterisks, no stage directions."
                         + actionRules;
 

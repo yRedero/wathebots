@@ -612,12 +612,26 @@ public final class TrainNavGrid {
         }
     }
 
-    /** Describe which wagon/zone {@code pos} is in (passed as context to the LLM). */
+    /** Coarse longitudinal train section ("front", "middle", "rear") from grid X bounds. */
+    public String describeCarSection(BlockPos pos) {
+        if (pos == null || sx < 24) return "";
+        double frac = (pos.getX() - minX) / (double) Math.max(1, sx);
+        if (frac < 0.33) return "rear";
+        if (frac > 0.67) return "front";
+        return "middle";
+    }
+
+    /** Describe which wagon/zone {@code pos} is in (passed as grounded location context to speech/LLM). */
     public String describeArea(BlockPos pos) {
-        if (pos == null) return "train";
-        if (pos.getY() >= minY + 8) return "roof";
-        double bestSq = 14.0 * 14.0;
-        String best = "corridor";
+        if (pos == null) return "the train";
+        if (isOnRoof(pos) || pos.getY() >= minY + 8) {
+            return pos.getY() >= minY + 5 ? "the roof" : "the outside ledge";
+        }
+        if (isSuspiciousExterior(pos)) {
+            return "the outside ledge";
+        }
+        double bestSq = 16.0 * 16.0;
+        String best = null;
         for (BlockPos p : barAnchors) {
             double d = p.getSquaredDistance(pos);
             if (d < bestSq) { bestSq = d; best = "bar"; }
@@ -634,7 +648,15 @@ public final class TrainNavGrid {
             double d = p.getSquaredDistance(pos);
             if (d < bestSq) { bestSq = d; best = "outside"; }
         }
-        return best;
+        if ("bar".equals(best)) return "the bar car";
+        if ("dining".equals(best)) return "the dining car";
+        if ("outside".equals(best)) return "the open deck";
+        if ("cabins".equals(best)) {
+            boolean inHall = (flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_CORRIDOR) != 0;
+            return inHall ? "the cabin hallway" : "the cabins";
+        }
+        String section = describeCarSection(pos);
+        return section.isEmpty() ? "the corridor" : "the " + section + " corridor";
     }
 
     /**

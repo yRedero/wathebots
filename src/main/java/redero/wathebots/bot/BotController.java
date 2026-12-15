@@ -29,8 +29,10 @@ import redero.wathebots.role.RoleBehavior;
 import redero.wathebots.role.VigilanteBehavior;
 import redero.wathebots.speech.SpeechScheduler.Priority;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
@@ -157,6 +159,15 @@ public class BotController {
     // 1-on-1 isolation unease (alone with just 1 other alive player in FOV)
     public UUID tenseWithUuid;
 
+    // P5B4: fair self-poison awareness & tainted food/drink/bed avoidance (never reads poisoner UUID)
+    private BlockPos lastConsumedPos;
+    private String lastConsumedType;
+    private String lastConsumedArea;
+    private long lastConsumedTick = Long.MIN_VALUE / 4;
+    private boolean wasPoisoned = false;
+    private final Map<BlockPos, Long> poisonedAvoidBlocks = new HashMap<>();
+    private final Map<String, Long> poisonedAvoidAreas = new HashMap<>();
+
     public BotController(EntityPlayerMPFake bot) {
         this.bot = bot;
         this.name = bot.getName().getString();
@@ -228,6 +239,13 @@ public class BotController {
         this.sneakTapWindow.clear();
         this.greetingCooldown.clear();
         this.tenseWithUuid = null;
+        this.lastConsumedPos = null;
+        this.lastConsumedType = null;
+        this.lastConsumedArea = null;
+        this.lastConsumedTick = Long.MIN_VALUE / 4;
+        this.wasPoisoned = false;
+        this.poisonedAvoidBlocks.clear();
+        this.poisonedAvoidAreas.clear();
         AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
         redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
@@ -300,6 +318,13 @@ public class BotController {
         this.seatCooldownTicks = 0;
         this.navGoal = null;
         this.buriedSamples = 0;
+        this.lastConsumedPos = null;
+        this.lastConsumedType = null;
+        this.lastConsumedArea = null;
+        this.lastConsumedTick = Long.MIN_VALUE / 4;
+        this.wasPoisoned = false;
+        this.poisonedAvoidBlocks.clear();
+        this.poisonedAvoidAreas.clear();
         AsyncPathfinder.cancel(bot.getUuid());
         if (bot.isSleeping()) bot.wakeUp();
         if (bot.hasVehicle()) bot.stopRiding();
@@ -432,6 +457,10 @@ public class BotController {
         // Instant crouch-spam greeting mirroring (every 4 ticks)
         if ((age + scanOffset) % 4 == 0) {
             tickPeaceSignMirror();
+        }
+        // Fair self-poison awareness (reads only own poisonTicks > 0, never poisoner UUID)
+        if ((age + scanOffset) % 5 == 0) {
+            tickPoisonAwareness();
         }
 
         // If an innocent picks up a dropped revolver, step up into VigilanteBehavior!
@@ -667,13 +696,14 @@ public class BotController {
                     return;
                 }
                 if (targetTaskPos == null) {
+                    long nowTick = bot.getServerWorld().getTime();
                     Optional<BlockPos> tray = NavTargets.findNearbyFoodOrDrinkTray(
                             bot.getServerWorld(), bot.getBlockPos(), wantDrink, 36);
-                    if (tray.isPresent()) {
+                    if (tray.isPresent() && !isPoisonRiskBlock(tray.get(), nowTick)) {
                         targetTaskPos = tray.get();
                         moveTo(targetTaskPos.toCenterPos(), false);
                     } else {
-                        // Move toward another car to look for a platter/tray
+                        // Move toward another car to look for a clean platter/tray
                         activityGoal = ActivityGoal.VISIT_CAR;
                     }
                     return;
@@ -688,8 +718,14 @@ public class BotController {
                         requestHoldItem(14);
                         bot.setCurrentHand(net.minecraft.util.Hand.MAIN_HAND);
                         consumeTicks = 50;
-                        memory.addClue(wantDrink ? "DRINK" : "EAT", name, "x=" + bot.getBlockX(),
-                                bot.getServerWorld().getTime(), 0.7f);
+                        long nowTick = bot.getServerWorld().getTime();
+                        String consumeArea = currentAreaName();
+                        lastConsumedPos = targetTaskPos;
+                        lastConsumedType = wantDrink ? "drink" : "food";
+                        lastConsumedArea = consumeArea;
+                        lastConsumedTick = nowTick;
+                        memory.addClue(wantDrink ? "DRINK" : "EAT", name, "in " + consumeArea,
+                                nowTick, 0.7f);
                     } else {
                         targetTaskPos = null;
                         pickNextActivityGoal();
@@ -728,7 +764,7 @@ public class BotController {
                     if (bed.isEmpty() && homeDoorPos != null) {
                         bed = NavTargets.findNearbyBed(bot.getServerWorld(), bot.getBlockPos(), 36);
                     }
-                    if (bed.isPresent()) {
+                    if (bed.isPresent() && !isPoisonRiskBlock(bed.get(), bot.getServerWorld().getTime())) {
                         targetTaskPos = bed.get();
                         // Path to a clear walkable stand cell beside the bed (never into the bed's hitbox!)
                         BlockPos stand = NavTargets.findAdjacentBedStand(bot.getServerWorld(), targetTaskPos)
@@ -748,8 +784,14 @@ public class BotController {
                     NavTargets.interactBlock(bot, targetTaskPos);
                     if (bot.isSleeping()) {
                         goalTimerTicks = 240; // up to 12s nap
-                        memory.addClue("SLEEP", name, currentAreaName(),
-                                bot.getServerWorld().getTime(), 0.7f);
+                        long nowTick = bot.getServerWorld().getTime();
+                        String sleepArea = currentAreaName();
+                        lastConsumedPos = targetTaskPos;
+                        lastConsumedType = "bed";
+                        lastConsumedArea = sleepArea;
+                        lastConsumedTick = nowTick;
+                        memory.addClue("SLEEP", name, "in " + sleepArea,
+                                nowTick, 0.7f);
                     } else {
                         targetTaskPos = null;
                         pickNextActivityGoal();
@@ -1308,7 +1350,7 @@ public class BotController {
         // Always glance toward the sound smoothly and log/share what we heard
         steering.face(pos);
         long now = bot.getServerWorld().getTime();
-        String detail = "heard " + reason + " near x=" + (int) pos.x;
+        String detail = "heard " + reason + " in " + describePosArea(pos);
         memory.addClue("HEARD_SOUND", reason, detail, now, loudness);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 this, loudness >= 0.9f ? "alert" : "curious", "HEARD_SOUND",
@@ -1676,7 +1718,7 @@ public class BotController {
         }
         if (!BotMemory.isInFieldOfView(bot, route.doorPos().toCenterPos())) return;
         doorCuriosityCooldown = 20 * 25;
-        String detail = "exterior door is open at x=" + route.doorPos().getX();
+        String detail = "exterior door is open in " + describePosArea(route.doorPos());
         memory.addClue("DOOR_JAMMED_OPEN", "door", detail, bot.getServerWorld().getTime(), 0.72f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 this, "curious", "DOOR_JAMMED_OPEN", "door",
@@ -1719,8 +1761,157 @@ public class BotController {
     }
 
     public String currentAreaName() {
+        if (phase == BotPhase.LOBBY) {
+            try {
+                MapVariablesWorldComponent mapVars = MapVariablesWorldComponent.KEY.get(bot.getServerWorld());
+                if (mapVars != null && mapVars.getReadyArea() != null
+                        && mapVars.getReadyArea().contains(bot.getPos())) {
+                    return "the boarding area";
+                }
+            } catch (Exception ignored) {}
+            return "the lobby";
+        }
+        return describePosArea(bot.getBlockPos());
+    }
+
+    public String describePosArea(BlockPos pos) {
+        if (pos == null) return "the train";
         TrainNavGrid grid = NavGridManager.get();
-        return grid != null && grid.isComplete() ? grid.describeArea(bot.getBlockPos()) : "train";
+        return grid != null && grid.isComplete() ? grid.describeArea(pos) : "the train";
+    }
+
+    public String describePosArea(Vec3d pos) {
+        return pos == null ? "the train" : describePosArea(BlockPos.ofFloored(pos));
+    }
+
+    /**
+     * Compact, grounded spatial context for LLM dialogue so bots always know where they
+     * stand, what car section they are in, their posture, and who is visibly beside them.
+     */
+    public String describeSpatialContext() {
+        String area = currentAreaName();
+        StringBuilder sb = new StringBuilder(area);
+        if (phase == BotPhase.IN_GAME) {
+            TrainNavGrid grid = NavGridManager.get();
+            if (grid != null && grid.isComplete()) {
+                String section = grid.describeCarSection(bot.getBlockPos());
+                if (!section.isEmpty() && !area.contains(section)) {
+                    sb.append(" (").append(section).append(" of train)");
+                }
+            }
+        }
+        if (bot.isSleeping()) {
+            sb.append(", lying in bed");
+        } else if (bot.hasVehicle() || seated) {
+            sb.append(", seated");
+        } else if (isOnRoof()) {
+            sb.append(", outside");
+        } else if (steering.hasTarget()) {
+            sb.append(", walking");
+        } else {
+            sb.append(", standing");
+        }
+        List<String> nearby = new ArrayList<>();
+        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+            if (other.squaredDistanceTo(bot) > 9.5 * 9.5) continue;
+            if (!BotSight.canSee(bot, other)) continue;
+            nearby.add(other.getName().getString());
+            if (nearby.size() >= 3) break;
+        }
+        if (nearby.isEmpty()) {
+            sb.append(", alone");
+        } else {
+            sb.append(", with ").append(String.join(", ", nearby));
+        }
+        return sb.toString();
+    }
+
+    /** Record a warned food/drink/bed block or area so this bot avoids consuming from it. */
+    public void markPoisonedRisk(BlockPos suspectBlock, String area, long now) {
+        if (suspectBlock != null) {
+            poisonedAvoidBlocks.put(suspectBlock.toImmutable(), now + 20L * 120L);
+        }
+        if (area != null && !area.isBlank()) {
+            poisonedAvoidAreas.put(area.toLowerCase(java.util.Locale.ROOT), now + 20L * 60L);
+        }
+    }
+
+    public boolean isPoisonRiskBlock(BlockPos pos, long now) {
+        if (pos == null) return false;
+        poisonedAvoidBlocks.entrySet().removeIf(e -> e.getValue() < now);
+        poisonedAvoidAreas.entrySet().removeIf(e -> e.getValue() < now);
+        for (BlockPos p : poisonedAvoidBlocks.keySet()) {
+            if (p.getSquaredDistance(pos) <= 2.5 * 2.5) return true;
+        }
+        String area = describePosArea(pos).toLowerCase(java.util.Locale.ROOT);
+        return poisonedAvoidAreas.containsKey(area);
+    }
+
+    /**
+     * Fair poison self-awareness: detects only the bot's own {@code poisonTicks > 0}
+     * (never reads {@code poisoner} UUID), warns nearby passengers, marks the last
+     * consumed food/drink/bed suspicious, and seeks help.
+     */
+    private void tickPoisonAwareness() {
+        if (!bot.isAlive() || bot.isSpectator() || phase != BotPhase.IN_GAME) return;
+        int ticks = 0;
+        try {
+            var pc = dev.doctor4t.wathe.cca.PlayerPoisonComponent.KEY.get(bot);
+            if (pc != null) ticks = pc.poisonTicks;
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (ticks <= 0) {
+            wasPoisoned = false;
+            return;
+        }
+        if (wasPoisoned) return;
+        wasPoisoned = true;
+
+        long now = bot.getServerWorld().getTime();
+        String curArea = currentAreaName();
+        boolean recentConsume = lastConsumedType != null && (now - lastConsumedTick) <= 20L * 45L;
+        String suspectArea = recentConsume && lastConsumedArea != null ? lastConsumedArea : curArea;
+        String srcDesc = recentConsume
+                ? ("the " + lastConsumedType + " in " + suspectArea)
+                : ("something in " + curArea);
+
+        markPoisonedRisk(recentConsume ? lastConsumedPos : null, suspectArea, now);
+        memory.addClue("SELF_POISONED", name, "I feel poisoned after " + srcDesc, now, 1.0f);
+        BotReportBus.reportPoisonWarning(this, recentConsume ? lastConsumedPos : null,
+                recentConsume ? lastConsumedType : "something", suspectArea);
+
+        redero.wathebots.speech.SpeechCoordinator.requestSpeech(
+                this, "alert", "SELF_POISONED", name,
+                "I've been poisoned! Suspect " + srcDesc + ". Warn nearby passengers not to touch it.",
+                null, "SELF_POISONED", null, 30.0f,
+                Priority.P0_INTERRUPT, false, suspectArea);
+
+        // Non-killers stop resting and run toward the vigilante or nearest trusted passenger for help
+        if (role == null || !role.canUseKiller()) {
+            if (bot.isSleeping()) bot.wakeUp();
+            if (bot.hasVehicle()) {
+                bot.stopRiding();
+                seated = false;
+            }
+            Vec3d helpTarget = memory.knownVigilantePos().orElse(null);
+            if (helpTarget == null) {
+                double bestSq = 28.0 * 28.0;
+                for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
+                    if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                    if (memory.isSuspectedKiller(other.getUuid(), now)) continue;
+                    double dSq = other.squaredDistanceTo(bot);
+                    if (dSq > 3.5 * 3.5 && dSq < bestSq) {
+                        bestSq = dSq;
+                        helpTarget = other.getPos();
+                    }
+                }
+            }
+            if (helpTarget != null) {
+                moveTo(helpTarget, true);
+            }
+        }
     }
 
     /** Called on server thread when the bot's LLM chooses {@code [ACTION:FOLLOW]}. */

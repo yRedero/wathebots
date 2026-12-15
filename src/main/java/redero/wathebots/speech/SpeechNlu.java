@@ -165,6 +165,7 @@ public final class SpeechNlu {
                 || lower.contains("poison") || lower.contains("crowbar") || lower.contains("blood");
         boolean isGreeting = lower.equals("hi") || lower.startsWith("hi ") || lower.startsWith("hey")
                 || lower.startsWith("hello") || lower.startsWith("yo ");
+        boolean isPoisonAlert = isPoisonAlertPhrase(lower);
 
         if (cfg.debugClues) {
             String targetLabel = resolved.primary() != null ? resolved.primary().getName().getString() : "\u2014";
@@ -327,7 +328,51 @@ public final class SpeechNlu {
             }
         }
 
-        boolean skipAmbientReply = !resolved.mentioned().isEmpty() || resolved.mode() == NameResolver.Mode.GROUP;
+        // P5B4: Spoken poison alerts ("I'm poisoned!", "the food is poisoned!", etc.)
+        boolean poisonHandled = false;
+        if (!persuasionHandled && isPoisonAlert && !listeners.isEmpty()) {
+            String speakerArea = describeArea(speaker.getPos());
+            for (BotController listener : listeners) {
+                listener.markPoisonedRisk(null, speakerArea, now);
+                listener.memory.addClue("PLAYER_POISONED", speaker.getName().getString(),
+                        speaker.getName().getString() + " says poisoned in " + speakerArea, now, 0.90f);
+                if (listener.role == null || !listener.role.canUseKiller()) {
+                    for (BotMemory.Sighting s : listener.memory.recentSightingsNear(speaker.getPos(), 9.0, now, 20L * 40L)) {
+                        if (s.uuid().equals(speaker.getUuid()) || s.uuid().equals(listener.bot.getUuid())) continue;
+                        listener.memory.reportSuspicion(s.uuid(), "near_poisoned_player", 0.40f, now + 20L * 35L);
+                    }
+                }
+            }
+            BotController poisonResponder = namedResponder;
+            if (poisonResponder == null) {
+                poisonResponder = listeners.stream()
+                        .min(Comparator.comparingDouble(b -> b.bot.squaredDistanceTo(speaker)))
+                        .orElse(null);
+            }
+            if (poisonResponder != null && !handled.contains(poisonResponder.bot.getUuid())) {
+                boolean isKiller = poisonResponder.role != null && poisonResponder.role.canUseKiller();
+                String pKey = isKiller ? "KILLER_POISON_DEFLECT" : "PLAYER_POISONED_REPLY";
+                String pTone = isKiller ? "casual" : "alert";
+                String pDetail = (isKiller
+                        ? "Act surprised/sympathetic without giving yourself away; "
+                        : "Alarmed — warn everyone not to eat or drink in " + speakerArea + "; ")
+                        + "Speaker=" + speaker.getName().getString() + " SpeakerArea=" + speakerArea;
+                poisonResponder.steering.face(speaker.getEyePos());
+                if (!isKiller && poisonResponder.bot.squaredDistanceTo(speaker) > 4.0 * 4.0
+                        && !poisonResponder.memory.isSuspectedKiller(speaker.getUuid(), now)) {
+                    poisonResponder.moveTo(speaker.getPos(), false);
+                }
+                SpeechCoordinator.requestSpeech(
+                        poisonResponder, pTone, "PLAYER_POISONED",
+                        speaker.getName().getString(), pDetail, transcript, pKey,
+                        hasLlmClients() ? speaker.getUuid() : null,
+                        maxRange, Priority.P1_CONVERSATIONAL, false, speakerArea);
+                handled.add(poisonResponder.bot.getUuid());
+                poisonHandled = true;
+            }
+        }
+
+        boolean skipAmbientReply = poisonHandled || !resolved.mentioned().isEmpty() || resolved.mode() == NameResolver.Mode.GROUP;
         if (!persuasionHandled && namedResponder != null) {
             speakToSpeaker(namedResponder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
             handled.add(namedResponder.bot.getUuid());
@@ -391,15 +436,19 @@ public final class SpeechNlu {
         if (resolved.primary() != null) {
             address += "(" + resolved.primary().getName().getString() + ")";
         }
+        String lowerT = transcript.toLowerCase(Locale.ROOT);
+        boolean locQuestion = isLocationQuestionPhrase(lowerT);
+        String speakerArea = describeArea(speaker.getPos());
         String detail = String.format(Locale.ROOT,
-                "Speaker=%s(trust=%.2f) Address=%s Players=%s",
+                "Speaker=%s(trust=%.2f,area=%s) Address=%s Players=%s",
                 speaker.getName().getString(), responder.memory.getTrust(speaker.getUuid()),
-                address, rosterSnippet(speaker));
+                speakerArea, address, rosterSnippet(speaker));
+        if (locQuestion) detail += " | asked where you are: answer with your exact Location";
         if ("whisper".equals(tone)) detail += " | whispered: lean in, answering quietly";
         // Item 2.3: only dispatch to Lane-C LLM when at least one LLM worker is online;
         // otherwise fall back cleanly to Lane-S PhraseBank without queueing into the void.
         UUID llmPrompter = hasLlmClients() ? speaker.getUuid() : null;
-        String fallbackKey = greeting ? "GREETING_REPLY" : "CONVERSATION_SHRUG";
+        String fallbackKey = locQuestion ? "LOCATION_SELF" : (greeting ? "GREETING_REPLY" : "CONVERSATION_SHRUG");
         SpeechCoordinator.requestSpeech(
                 responder, tone, "PLAYER_CONVERSATION",
                 speaker.getName().getString(),
@@ -573,12 +622,7 @@ public final class SpeechNlu {
         try {
             var grid = NavGridManager.get();
             if (grid != null && grid.isComplete()) {
-                String raw = grid.describeArea(BlockPos.ofFloored(pos));
-                return switch (raw) {
-                    case "bar" -> "bar car";
-                    case "dining" -> "dining car";
-                    default -> raw; // corridor / cabins / roof / outside read fine as-is
-                };
+                return grid.describeArea(BlockPos.ofFloored(pos));
             }
         } catch (Throwable ignored) {}
         return "far end";
@@ -711,5 +755,37 @@ public final class SpeechNlu {
 
     public static boolean hasLlmClients() {
         return !SpeechPayloads.llmClients().isEmpty();
+    }
+
+    private static boolean isPoisonAlertPhrase(String lower) {
+        if (lower == null || lower.isEmpty()) return false;
+        return lower.contains("i'm poisoned")
+                || lower.contains("im poisoned")
+                || lower.contains("i got poisoned")
+                || lower.contains("been poisoned")
+                || lower.contains("was poisoned")
+                || lower.contains("am poisoned")
+                || lower.contains("feel poisoned")
+                || lower.contains("feeling poisoned")
+                || lower.contains("poisoned me")
+                || lower.contains("drink is poisoned")
+                || lower.contains("food is poisoned")
+                || lower.contains("bed is poisoned")
+                || lower.contains("platter is poisoned")
+                || lower.contains("it's poisoned")
+                || lower.contains("its poisoned")
+                || lower.contains("scorpion");
+    }
+
+    private static boolean isLocationQuestionPhrase(String lower) {
+        if (lower == null || lower.isEmpty()) return false;
+        return lower.contains("where are you")
+                || lower.contains("where u at")
+                || lower.contains("where you at")
+                || lower.contains("where are we")
+                || lower.contains("which car")
+                || lower.contains("what car")
+                || lower.contains("where is everyone")
+                || lower.contains("where is everybody");
     }
 }

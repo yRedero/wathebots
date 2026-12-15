@@ -63,9 +63,10 @@ public final class BotReportBus {
         MinecraftServer server = finder.bot.getServer();
         if (server == null) return;
         long now = finder.bot.getServerWorld().getTime();
+        String area = finder.describePosArea(pos);
         String msg = skeleton
-                ? "I found an old skeleton near x=" + (int) pos.x + "..."
-                : "There's a dead body near x=" + (int) pos.x + "!";
+                ? "I found an old skeleton in " + area + "..."
+                : "There's a dead body in " + area + "!";
         finder.memory.addClue("BODY_FOUND", skeleton ? "skeleton" : "body", msg, now, skeleton ? 0.55f : 0.90f);
         redero.wathebots.speech.SpeechCoordinator.requestSpeech(
                 finder, skeleton ? "curious" : "alert", "BODY_FOUND",
@@ -74,7 +75,7 @@ public final class BotReportBus {
                 null, 28.0f,
                 skeleton ? redero.wathebots.speech.SpeechScheduler.Priority.P2_REACTIVE
                         : redero.wathebots.speech.SpeechScheduler.Priority.P0_INTERRUPT,
-                false);
+                false, area);
         if (!skeleton) {
             BotRegistry.broadcastNoise(finder.bot.getServerWorld(), pos, 26.0,
                     finder.bot.getUuid(), "body_found", 0.85f);
@@ -203,6 +204,42 @@ public final class BotReportBus {
                     }
                 }
             } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Broadcast a fair, observation-only poison warning when a bot feels poisoned.
+     * Nearby bots avoid the suspected tray/bed/area and mildly suspect anyone they
+     * personally saw lingering near that spot shortly before (never reads poisoner UUID).
+     */
+    public static void reportPoisonWarning(
+            BotController victim,
+            net.minecraft.util.math.BlockPos suspectBlock,
+            String sourceType,
+            String area) {
+        if (victim == null || victim.bot == null) return;
+        BotRegistry registry = BotRegistry.get();
+        if (registry == null) return;
+        long now = victim.bot.getServerWorld().getTime();
+        double hearSq = HEAR_RANGE * HEAR_RANGE;
+        net.minecraft.util.math.Vec3d focusPos = suspectBlock != null
+                ? suspectBlock.toCenterPos() : victim.bot.getPos();
+        String safeArea = (area == null || area.isBlank()) ? victim.currentAreaName() : area;
+        String src = (sourceType == null || sourceType.isBlank()) ? "something" : sourceType;
+
+        for (BotController listener : registry.all()) {
+            if (listener == victim || !listener.isAlive() || listener.bot.isSpectator()) continue;
+            if (listener.bot.getWorld() != victim.bot.getWorld()) continue;
+            if (listener.bot.squaredDistanceTo(victim.bot) > hearSq) continue;
+            listener.markPoisonedRisk(suspectBlock, safeArea, now);
+            listener.memory.addClue("POISON_WARNING", victim.name,
+                    "poisoned from " + src + " in " + safeArea, now, 0.85f);
+            if (listener.role == null || !listener.role.canUseKiller()) {
+                for (BotMemory.Sighting s : listener.memory.recentSightingsNear(focusPos, 8.0, now, 20L * 40L)) {
+                    if (s.uuid().equals(victim.bot.getUuid()) || s.uuid().equals(listener.bot.getUuid())) continue;
+                    listener.memory.reportSuspicion(s.uuid(), "near_poison_source", 0.42f, now + GOSSIP_SUSPECT_TTL_TICKS);
+                }
+            }
         }
     }
 }
