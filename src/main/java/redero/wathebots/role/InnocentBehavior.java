@@ -89,7 +89,7 @@ public class InnocentBehavior implements RoleBehavior {
             if (other.squaredDistanceTo(bot) > 10.0 * 10.0) continue;
             if (ctx.memory.suspicionConfidence(other.getUuid(), nowTick) >= 0.75f
                     && redero.wathebots.bot.BotMemory.isInFieldOfView(bot, other.getEyePos())
-                    && bot.canSee(other)) {
+                    && redero.wathebots.bot.BotSight.canSee(bot, other)) {
                 var grid = redero.wathebots.nav.NavGridManager.get();
                 if (grid != null && grid.isSuspiciousExterior(other.getBlockPos())) {
                     BotReportBus.reportSighting(
@@ -126,7 +126,7 @@ public class InnocentBehavior implements RoleBehavior {
         if (!droppedGuns.isEmpty() && !redero.wathebots.game.WatheActions.hasItem(
                 bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))) {
             var gunItem = droppedGuns.get(0);
-            if (redero.wathebots.bot.BotMemory.isInFieldOfView(bot, gunItem.getPos()) && bot.canSee(gunItem)) {
+            if (redero.wathebots.bot.BotMemory.isInFieldOfView(bot, gunItem.getPos()) && redero.wathebots.bot.BotSight.canSee(bot, gunItem)) {
                 ctx.moveTo(gunItem.getPos(), true);
                 ctx.steering.tick();
                 return;

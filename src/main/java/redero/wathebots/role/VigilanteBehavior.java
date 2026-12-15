@@ -99,7 +99,7 @@ public class VigilanteBehavior implements RoleBehavior {
                     && (ctx.personality.aggression >= 0.50f || conf >= 0.90f);
             if (!psycho && conf < minConfidence && !suspiciousRoof) continue;
             double dSq = other.squaredDistanceTo(bot);
-            if (dSq < bestDistSq && bot.canSee(other)) {
+            if (dSq < bestDistSq && redero.wathebots.bot.BotSight.canSee(bot, other)) {
                 bestDistSq = dSq;
                 best = other;
             }

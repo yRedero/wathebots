@@ -530,7 +530,7 @@ public final class SpeechNlu {
     private static boolean seesRightNow(BotController bot, ServerPlayerEntity subject, long now) {
         if (bot.bot.getWorld() != subject.getWorld()) return false;
         if (bot.bot.squaredDistanceTo(subject) > 14.0 * 14.0) return false;
-        if (!bot.bot.canSee(subject)) return false;
+        if (!redero.wathebots.bot.BotSight.canSee(bot.bot, subject)) return false;
         if (!BotMemory.isInFieldOfView(bot.bot, subject.getEyePos())) return false;
         BotMemory.Sighting s = bot.memory.latestSighting(subject.getUuid()).orElse(null);
         return s != null && now - s.tick() <= 60;

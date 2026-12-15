@@ -539,7 +539,7 @@ public class BotController {
                 if (!(other.getVehicle() instanceof dev.doctor4t.wathe.block.entity.SeatEntity)) continue;
                 if (other.squaredDistanceTo(bot) > 8.5 * 8.5) continue;
                 if (!BotMemory.isInFieldOfView(bot, other.getEyePos())) continue;
-                if (!bot.canSee(other)) continue;
+                if (!BotSight.canSee(bot, other)) continue;
                 if (random.nextFloat() < 0.04f + personality.socialness * 0.05f) {
                     requestSitGoal();
                     break;
@@ -979,7 +979,7 @@ public class BotController {
             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
             if (killers.contains(other.getUuid())) continue;
             if (other.squaredDistanceTo(doorCenter) <= 5.5 * 5.5) return true;
-            if (other.squaredDistanceTo(bot) <= rSq && other.canSee(bot)) return true;
+            if (other.squaredDistanceTo(bot) <= rSq && BotSight.canSee(other, bot)) return true;
             if (other.squaredDistanceTo(doorCenter) <= rSq
                     && NavTargets.hasClearBlockSight(world, other, doorPos)) return true;
         }
@@ -1198,7 +1198,7 @@ public class BotController {
                         if (killers.contains(other.getUuid())) continue;
                         double dDoorSq = other.squaredDistanceTo(doorCenter);
                         double dBotSq = other.squaredDistanceTo(bot);
-                        if ((dBotSq <= 4.5 * 4.5 || dDoorSq <= 3.8 * 3.8) && bot.canSee(other)) {
+                        if ((dBotSq <= 4.5 * 4.5 || dDoorSq <= 3.8 * 3.8) && BotSight.canSee(bot, other)) {
                             nearbyEnemies++;
                             if (dDoorSq <= 3.8 * 3.8 || dBotSq <= 3.8 * 3.8) loneTarget = other;
                         }
@@ -1240,7 +1240,7 @@ public class BotController {
                         ? roofRoute.insideStand().toCenterPos()
                         : target.getPos();
                 steering.walkPreciselyTo(stepGoal, 0.90f);
-                if (bot.distanceTo(target) <= 2.6 && bot.canSee(target)) {
+                if (bot.distanceTo(target) <= 2.6 && BotSight.canSee(bot, target)) {
                     boolean struck = redero.wathebots.game.WatheActions.tryStab(bot, target)
                             || redero.wathebots.game.WatheActions.tryShoot(bot, target);
                     if (struck) {
@@ -1286,7 +1286,7 @@ public class BotController {
         for (ServerPlayerEntity other : world.getPlayers()) {
             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
             if (killers.contains(other.getUuid())) continue;
-            if (other.squaredDistanceTo(bot) <= 14.0 * 14.0 && other.canSee(bot)) {
+            if (other.squaredDistanceTo(bot) <= 14.0 * 14.0 && BotSight.canSee(other, bot)) {
                 return false;
             }
         }
@@ -1600,7 +1600,7 @@ public class BotController {
                 if (other == bot || !other.isAlive() || other.isSpectator() || other.isSleeping()) continue;
                 if (other.squaredDistanceTo(bot) > 6.5 * 6.5) continue;
                 if (!BotMemory.isInFieldOfView(bot, other.getEyePos())) continue;
-                if (!bot.canSee(other)) continue;
+                if (!BotSight.canSee(bot, other)) continue;
                 steering.face(other.getEyePos());
                 if (random.nextFloat() < 0.35f + personality.socialness * 0.45f) {
                     if (!memory.isSuspectedKiller(other.getUuid(), bot.getServerWorld().getTime())) {
@@ -1990,7 +1990,7 @@ public class BotController {
             if (other.squaredDistanceTo(bot) > 22.0 * 22.0) continue;
             BlockPos otherPos = other.getBlockPos();
             if (!grid.isSuspiciousExterior(otherPos)) continue;
-            if (!BotMemory.isInFieldOfView(bot, other.getEyePos()) || !bot.canSee(other)) continue;
+            if (!BotMemory.isInFieldOfView(bot, other.getEyePos()) || !BotSight.canSee(bot, other)) continue;
 
             UUID otherId = other.getUuid();
             Long prev = outsideSpotCooldown.get(otherId);

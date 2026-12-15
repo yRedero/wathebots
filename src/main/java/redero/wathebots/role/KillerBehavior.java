@@ -164,7 +164,7 @@ public class KillerBehavior implements RoleBehavior {
                 return;
             }
             double pDist = bot.distanceTo(psychoTarget);
-            if (pDist <= 3.1 && bot.canSee(psychoTarget)) {
+            if (pDist <= 3.1 && redero.wathebots.bot.BotSight.canSee(bot, psychoTarget)) {
                 ctx.steering.face(psychoTarget.getEyePos());
                 WatheActions.tryBatHit(bot, psychoTarget);
             }
@@ -355,7 +355,7 @@ public class KillerBehavior implements RoleBehavior {
         }
 
         double dist = bot.distanceTo(target);
-        if (dist <= STAB_RANGE && bot.canSee(target)) {
+        if (dist <= STAB_RANGE && redero.wathebots.bot.BotSight.canSee(bot, target)) {
             List<ServerPlayerEntity> witnesses = findWitnesses(bot, target);
             boolean canKill;
             ServerPlayerEntity frameWitness = null;
@@ -497,7 +497,7 @@ public class KillerBehavior implements RoleBehavior {
             if (candidate == bot || !candidate.isAlive() || candidate.isSpectator()) continue;
             if (teammates.contains(candidate.getUuid())) continue;
             double dist = candidate.distanceTo(bot);
-            double score = dist - (bot.canSee(candidate) ? 6.0 : 0.0);
+            double score = dist - (redero.wathebots.bot.BotSight.canSee(bot, candidate) ? 6.0 : 0.0);
             if (score < bestScore) {
                 bestScore = score;
                 best = candidate;
@@ -593,7 +593,7 @@ public class KillerBehavior implements RoleBehavior {
         for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
             if (teammates.contains(other.getUuid())) continue;
-            if (other.squaredDistanceTo(bot) <= 4.5 * 4.5 && bot.canSee(other)
+            if (other.squaredDistanceTo(bot) <= 4.5 * 4.5 && redero.wathebots.bot.BotSight.canSee(bot, other)
                     && findWitnesses(bot, other).isEmpty()) {
                 return other;
             }
@@ -608,7 +608,7 @@ public class KillerBehavior implements RoleBehavior {
             if (other == killer || other == target) continue;
             if (!other.isAlive() || other.isSpectator()) continue;
             if (teammates.contains(other.getUuid())) continue;
-            if (other.squaredDistanceTo(killer) <= witnessSq && other.canSee(killer)) {
+            if (other.squaredDistanceTo(killer) <= witnessSq && redero.wathebots.bot.BotSight.canSee(other, killer)) {
                 result.add(other);
             }
         }

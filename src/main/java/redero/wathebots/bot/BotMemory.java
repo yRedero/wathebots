@@ -304,7 +304,7 @@ public class BotMemory {
             double dSq = other.squaredDistanceTo(observer);
             if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
                     && isInFieldOfView(observer, other.getEyePos())
-                    && observer.canSee(other)) {
+                    && BotSight.canSee(observer, other)) {
                 bestDistSq = dSq;
                 best = other;
             }
@@ -322,7 +322,7 @@ public class BotMemory {
             double dSq = other.squaredDistanceTo(observer);
             if (dSq <= SIGHT_RANGE * SIGHT_RANGE && dSq < bestDistSq
                     && isInFieldOfView(observer, other.getEyePos())
-                    && observer.canSee(other)) {
+                    && BotSight.canSee(observer, other)) {
                 bestDistSq = dSq;
                 best = other;
             }
@@ -345,7 +345,7 @@ public class BotMemory {
             if (other == observer || !other.isAlive() || other.isSpectator()) continue;
             if (other.squaredDistanceTo(observer) > sightSq) continue;
             if (!isInFieldOfView(observer, other.getEyePos())) continue;
-            if (!observer.canSee(other)) continue;
+            if (!BotSight.canSee(observer, other)) continue;
             visibleNow.add(other);
 
             ItemStack main = other.getMainHandStack();
@@ -429,7 +429,7 @@ public class BotMemory {
             double dSq = body.squaredDistanceTo(observer);
             if (dSq < bestDistSq
                     && isInFieldOfView(observer, body.getPos().add(0, 0.4, 0))
-                    && observer.canSee(body)) {
+                    && BotSight.canSee(observer, body)) {
                 bestDistSq = dSq;
                 closest = body;
             }
