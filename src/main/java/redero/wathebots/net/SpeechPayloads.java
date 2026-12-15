@@ -11,6 +11,8 @@ import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.util.Identifier;
 import redero.wathebots.WatheBots;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -24,12 +26,13 @@ import static redero.wathebots.WatheBots.LOGGER;
  */
 public final class SpeechPayloads {
     private static final Set<UUID> LLM_CLIENTS = ConcurrentHashMap.newKeySet();
+    private static final Set<UUID> LLM_BUSY_CLIENTS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Boolean> TTS_CLIENTS = new ConcurrentHashMap<>();
 
     private SpeechPayloads() {}
 
-    /** C2S: client advertises whether it offers local LLM phrasing and/or local TTS. */
-    public record SpeechCapabilityPayload(boolean hasLlm, boolean hasTts) implements CustomPayload {
+    /** C2S: client advertises local LLM/TTS availability plus whether its LLM worker is currently busy. */
+    public record SpeechCapabilityPayload(boolean hasLlm, boolean hasTts, boolean workerBusy) implements CustomPayload {
         public static final Id<SpeechCapabilityPayload> ID =
                 new Id<>(Identifier.of(WatheBots.MOD_ID, "speech_capability"));
 
@@ -37,6 +40,7 @@ public final class SpeechPayloads {
                 PacketCodec.tuple(
                         PacketCodecs.BOOL, SpeechCapabilityPayload::hasLlm,
                         PacketCodecs.BOOL, SpeechCapabilityPayload::hasTts,
+                        PacketCodecs.BOOL, SpeechCapabilityPayload::workerBusy,
                         SpeechCapabilityPayload::new);
 
         @Override
@@ -62,7 +66,11 @@ public final class SpeechPayloads {
         }
     }
 
-    /** S2C: compact LLM generation job dispatched round-robin to ONE opted-in LLM client. */
+    /**
+     * S2C: compact, redacted LLM generation job dispatched to ONE opted-in client worker.
+     * P5c adds conversation mode, intent, server-pre-gated {@code allowedActionsMask},
+     * {@code sessionId}, observation-only {@code digest}, and multi-turn {@code history}.
+     */
     public record LlmJobPayload(
             String requestId,
             String speakerUuid,
@@ -74,8 +82,27 @@ public final class SpeechPayloads {
             String detail,
             String recentClues,
             String heardPrompt,
-            String language
+            String language,
+            byte mode,
+            String intent,
+            int allowedActionsMask,
+            int sessionId,
+            String digest,
+            List<String> history
     ) implements CustomPayload {
+        public static final byte MODE_CONVERSATION = 0;
+        public static final byte MODE_REACTION = 1;
+        public static final byte MODE_REPORT = 2;
+
+        // Server-pre-gated action mask bits (LLM is only shown actions legal right now)
+        public static final int ACT_GOTO_CAR     = 1 << 0;
+        public static final int ACT_FOLLOW       = 1 << 1;
+        public static final int ACT_STOP_FOLLOW  = 1 << 2;
+        public static final int ACT_LEAD_TO_CLUE = 1 << 3;
+        public static final int ACT_SUSPECT      = 1 << 4;
+        public static final int ACT_VOUCH        = 1 << 5;
+        public static final int ACT_BACK_AWAY    = 1 << 6;
+
         public static final Id<LlmJobPayload> ID =
                 new Id<>(Identifier.of(WatheBots.MOD_ID, "llm_job"));
 
@@ -93,20 +120,46 @@ public final class SpeechPayloads {
                             buf.writeString(v.recentClues, 256);
                             buf.writeString(v.heardPrompt, 256);
                             buf.writeString(v.language, 16);
+                            buf.writeByte(v.mode);
+                            buf.writeString(v.intent == null ? "" : v.intent, 32);
+                            buf.writeInt(v.allowedActionsMask);
+                            buf.writeInt(v.sessionId);
+                            buf.writeString(v.digest == null ? "" : v.digest, 640);
+                            List<String> hist = v.history == null ? List.of() : v.history;
+                            int count = Math.min(6, hist.size());
+                            buf.writeVarInt(count);
+                            for (int i = 0; i < count; i++) {
+                                String entry = hist.get(i);
+                                buf.writeString(entry == null ? "" : (entry.length() > 180 ? entry.substring(0, 180) : entry), 180);
+                            }
                         },
-                        buf -> new LlmJobPayload(
-                                buf.readString(64),
-                                buf.readString(40),
-                                buf.readString(32),
-                                buf.readString(96),
-                                buf.readString(24),
-                                buf.readString(32),
-                                buf.readString(64),
-                                buf.readString(256),
-                                buf.readString(256),
-                                buf.readString(256),
-                                buf.readString(16)
-                        ));
+                        buf -> {
+                            String reqId = buf.readString(64);
+                            String spUuid = buf.readString(40);
+                            String spName = buf.readString(32);
+                            String persona = buf.readString(96);
+                            String tone = buf.readString(24);
+                            String clueType = buf.readString(32);
+                            String subject = buf.readString(64);
+                            String detail = buf.readString(256);
+                            String recentClues = buf.readString(256);
+                            String heardPrompt = buf.readString(256);
+                            String lang = buf.readString(16);
+                            byte mode = buf.readByte();
+                            String intent = buf.readString(32);
+                            int mask = buf.readInt();
+                            int sessionId = buf.readInt();
+                            String digest = buf.readString(640);
+                            int count = Math.max(0, Math.min(6, buf.readVarInt()));
+                            List<String> hist = new ArrayList<>(count);
+                            for (int i = 0; i < count; i++) {
+                                hist.add(buf.readString(180));
+                            }
+                            return new LlmJobPayload(
+                                    reqId, spUuid, spName, persona, tone, clueType,
+                                    subject, detail, recentClues, heardPrompt, lang,
+                                    mode, intent, mask, sessionId, digest, hist);
+                        });
 
         @Override
         public Id<? extends CustomPayload> getId() {
@@ -227,11 +280,17 @@ public final class SpeechPayloads {
 
         ServerPlayNetworking.registerGlobalReceiver(SpeechCapabilityPayload.ID, (payload, ctx) -> {
             UUID id = ctx.player().getUuid();
-            if (payload.hasLlm()) LLM_CLIENTS.add(id);
-            else LLM_CLIENTS.remove(id);
+            if (payload.hasLlm()) {
+                LLM_CLIENTS.add(id);
+                if (payload.workerBusy()) LLM_BUSY_CLIENTS.add(id);
+                else LLM_BUSY_CLIENTS.remove(id);
+            } else {
+                LLM_CLIENTS.remove(id);
+                LLM_BUSY_CLIENTS.remove(id);
+            }
             TTS_CLIENTS.put(id, payload.hasTts());
-            LOGGER.info("[wathebots] speech capability from {}: llm={} tts={}",
-                    ctx.player().getName().getString(), payload.hasLlm(), payload.hasTts());
+            LOGGER.debug("[wathebots] speech capability from {}: llm={} tts={} busy={}",
+                    ctx.player().getName().getString(), payload.hasLlm(), payload.hasTts(), payload.workerBusy());
         });
 
         ServerPlayNetworking.registerGlobalReceiver(SpeechResultPayload.ID, (payload, ctx) -> {
@@ -280,6 +339,18 @@ public final class SpeechPayloads {
         return java.util.List.copyOf(LLM_CLIENTS);
     }
 
+    public static boolean isWorkerBusy(UUID playerId) {
+        return playerId != null && LLM_BUSY_CLIENTS.contains(playerId);
+    }
+
+    public static int idleLlmWorkerCount() {
+        int idle = 0;
+        for (UUID id : LLM_CLIENTS) {
+            if (!LLM_BUSY_CLIENTS.contains(id)) idle++;
+        }
+        return idle;
+    }
+
     public static boolean sendLlmJob(ServerPlayerEntity target, LlmJobPayload payload) {
         if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, LlmJobPayload.ID)) {
             return false;
@@ -320,6 +391,7 @@ public final class SpeechPayloads {
 
     public static void clearPlayer(UUID playerId) {
         LLM_CLIENTS.remove(playerId);
+        LLM_BUSY_CLIENTS.remove(playerId);
         TTS_CLIENTS.remove(playerId);
     }
 }

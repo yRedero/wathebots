@@ -14,23 +14,27 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
- * Off-thread distributed client LLM worker.
- * Generates natural spoken dialogue AND optional {@code [ACTION:...]} gameplay decisions.
+ * Off-thread distributed client LLM worker (P5c: multi-turn {@code messages[]},
+ * mode-specific prompts, server-pre-gated action menu, and busy signaling).
  */
 public final class ClientLlmWorker {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-llm");
     private static final Gson GSON = new Gson();
     private static final Pattern THINK_BLOCK = Pattern.compile("(?is)<think>.*?</think>");
+    private static final int WORKER_THREADS = 2;
+    private static final AtomicInteger IN_FLIGHT = new AtomicInteger(0);
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
-    private static final ExecutorService EXEC = Executors.newFixedThreadPool(2, r -> {
+    private static final ExecutorService EXEC = Executors.newFixedThreadPool(WORKER_THREADS, r -> {
         Thread t = new Thread(r, "wathebots-llm-worker");
         t.setDaemon(true);
         return t;
@@ -38,9 +42,18 @@ public final class ClientLlmWorker {
 
     private ClientLlmWorker() {}
 
+    /** True when all local worker slots are saturated so the server prefers an idle peer. */
+    public static boolean isBusy() {
+        return IN_FLIGHT.get() >= WORKER_THREADS;
+    }
+
     public static void submit(LlmJobPayload job) {
         ClientVoiceConfig cfg = ClientVoiceConfig.get();
         if (!cfg.enableLlmWorker) return;
+
+        boolean wasBusy = isBusy();
+        IN_FLIGHT.incrementAndGet();
+        if (!wasBusy && isBusy()) WatheBotsClient.notifyLlmBusyChanged();
 
         EXEC.submit(() -> {
             try {
@@ -51,6 +64,10 @@ public final class ClientLlmWorker {
                 }
             } catch (Exception e) {
                 LOGGER.debug("[wathebots-llm] job {} failed: {}", job.requestId(), e.getMessage());
+            } finally {
+                boolean before = isBusy();
+                IN_FLIGHT.decrementAndGet();
+                if (before && !isBusy()) WatheBotsClient.notifyLlmBusyChanged();
             }
         });
     }
@@ -60,63 +77,98 @@ public final class ClientLlmWorker {
         boolean hasPlayerSpeech = job.heardPrompt() != null && !job.heardPrompt().isBlank();
         boolean isPersuasion = job.clueType() != null && job.clueType().startsWith("PERSUASION_");
 
+        String modeStyle = switch (job.mode()) {
+            case LlmJobPayload.MODE_REACTION ->
+                    "Give a punchy, in-the-moment reaction (5–14 words, natural voice chat).";
+            case LlmJobPayload.MODE_REPORT ->
+                    "Share your observation plainly in ONE short spoken sentence (7–18 words, voice chat).";
+            default ->
+                    "Answer like a real player in voice chat: ONE short, natural sentence (6–18 words), staying on topic with the conversation history.";
+        };
+
         String actionRules;
         if (isPersuasion) {
-            // Item 7: server PersuasionEngine already made the deterministic verdict — LLM only voices it naturally!
-            actionRules = "\nIMPORTANT: Your decision is ALREADY decided by the game engine in 'Info:' below. "
-                    + "Phrase that exact decision and reason naturally in your own voice as ONE short spoken sentence. "
-                    + "Do NOT contradict the decision, do NOT reveal your secret role, and do NOT emit any [ACTION:...] tag.";
-        } else if (hasPlayerSpeech) {
-            actionRules = "\nIf what they said warrants a physical action, append ONE tag at the VERY END of your reply:\n"
-                    + "- [ACTION:GOTO_CAR=bar] or dining, cabins, outside, front, back (if they report a dead body/clue in another car or ask you to check a car)\n"
-                    + "- [ACTION:FOLLOW] (if they ask you to follow/come with them and you trust them)\n"
-                    + "- [ACTION:SUSPECT=PlayerName] (if they accuse or report someone suspicious)\n"
-                    + "- [ACTION:VOUCH=PlayerName] (if they vouch for someone's innocence)\n"
-                    + "- [ACTION:BACK_AWAY] (if they threaten you or sound dangerous)\n"
-                    + "Omit the tag if just chatting.";
+            actionRules = "\nIMPORTANT: Your decision is ALREADY decided in 'Info:' below. "
+                    + "Voice that exact decision and reason naturally in ONE short sentence. "
+                    + "Do NOT contradict it, do NOT mention secret roles, and emit NO [ACTION:...] tag.";
+        } else if (hasPlayerSpeech && job.allowedActionsMask() != 0) {
+            actionRules = buildActionRules(job.allowedActionsMask());
         } else {
             actionRules = "";
         }
 
         String systemPrompt =
-                "You are " + job.speakerName() + ", a real human player in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
-                        + "Personality: " + job.personaTag() + ". "
-                        + "Speak in language '" + lang + "' — ONE short, casual, natural spoken sentence (6–18 words, like real voice chat). "
-                        + "Stay grounded in your exact 'Location=' from Info — never invent a different car or claim to be somewhere else. "
-                        + "NEVER repeat prompt labels like 'Tone:' or 'Context:', NEVER say 'small talk', no quotes, no asterisks, no stage directions."
+                "You are " + job.speakerName() + ", a passenger in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
+                        + "Traits: " + job.personaTag() + ". "
+                        + "Speak in language '" + lang + "'. " + modeStyle + " "
+                        + "Only state things grounded in your 'Memory:' and 'Info:' — never invent sightings, cars, or weapons you did not observe. "
+                        + "Never talk about game roles, team roles, or system mechanics. "
+                        + "No prompt labels, no quotes, no asterisks, no stage directions."
                         + actionRules;
 
+        JsonArray messages = new JsonArray();
+        JsonObject sysMsg = new JsonObject();
+        sysMsg.addProperty("role", "system");
+        sysMsg.addProperty("content", systemPrompt);
+        messages.add(sysMsg);
+
+        // P5c: replay prior turns of the active DialogueSession as real user/assistant messages
+        List<String> history = job.history() == null ? List.of() : job.history();
+        int histLimit = history.size();
+        if (hasPlayerSpeech && histLimit > 0) {
+            String last = history.get(histLimit - 1);
+            if (last.startsWith("U|") && last.substring(2).trim().equalsIgnoreCase(job.heardPrompt().trim())) {
+                histLimit--;
+            }
+        }
+        for (int i = 0; i < histLimit; i++) {
+            String entry = history.get(i);
+            if (entry == null || entry.length() < 3 || entry.charAt(1) != '|') continue;
+            char who = entry.charAt(0);
+            String turnText = entry.substring(2).trim();
+            if (turnText.isEmpty()) continue;
+            JsonObject m = new JsonObject();
+            m.addProperty("role", who == 'A' ? "assistant" : "user");
+            m.addProperty("content", turnText);
+            messages.add(m);
+        }
+
         StringBuilder user = new StringBuilder();
-        user.append("Situation (").append(job.tone()).append("): ").append(job.clueType());
-        if (!job.subject().isBlank()) user.append(" — ").append(job.subject());
+        if (job.digest() != null && !job.digest().isBlank()) {
+            user.append("Memory:\n").append(job.digest()).append("\n\n");
+        } else if (job.recentClues() != null && !job.recentClues().isBlank()) {
+            user.append("Memory: ").append(job.recentClues()).append('\n');
+        }
+        user.append("Tone: ").append(job.tone());
+        if (job.intent() != null && !job.intent().isBlank()) {
+            user.append(" | Intent: ").append(job.intent());
+        }
         user.append('\n');
-        if (!job.detail().isBlank()) user.append("Info: ").append(job.detail()).append('\n');
-        if (!job.recentClues().isBlank()) user.append("Your memory: ").append(job.recentClues()).append('\n');
+        if (job.detail() != null && !job.detail().isBlank()) {
+            user.append("Info: ").append(job.detail()).append('\n');
+        }
         if (hasPlayerSpeech) {
-            user.append(job.subject()).append(" just said to you: \"").append(job.heardPrompt()).append("\"\n");
+            String who = (job.subject() == null || job.subject().isBlank()) ? "A passenger" : job.subject();
+            user.append(who).append(" says to you: \"").append(job.heardPrompt()).append("\"\n");
             user.append(isPersuasion
-                    ? "Reply directly to them voicing your exact decision above:"
-                    : "Reply directly to them (plus optional [ACTION:...] at the end):");
+                    ? "Reply voicing your exact decision:"
+                    : (job.allowedActionsMask() != 0
+                            ? "Reply directly (plus optional allowed [ACTION:...] at the end):"
+                            : "Reply directly:"));
         } else {
             user.append("What do you say out loud right now?");
         }
 
-        JsonObject sysMsg = new JsonObject();
-        sysMsg.addProperty("role", "system");
-        sysMsg.addProperty("content", systemPrompt);
         JsonObject usrMsg = new JsonObject();
         usrMsg.addProperty("role", "user");
         usrMsg.addProperty("content", user.toString());
-
-        JsonArray messages = new JsonArray();
-        messages.add(sysMsg);
         messages.add(usrMsg);
 
         JsonObject body = new JsonObject();
         body.addProperty("model", cfg.llmModel);
         body.add("messages", messages);
-        body.addProperty("max_tokens", 80);
-        body.addProperty("temperature", 0.8);
+        body.addProperty("max_tokens", 90);
+        body.addProperty("temperature", 0.75);
         body.addProperty("stream", false);
         if (cfg.llmKeepAlive != null && !cfg.llmKeepAlive.isBlank()) {
             body.addProperty("keep_alive", cfg.llmKeepAlive);
@@ -146,5 +198,34 @@ public final class ClientLlmWorker {
         JsonObject msg = choices.get(0).getAsJsonObject().getAsJsonObject("message");
         String content = msg != null && msg.has("content") ? msg.get("content").getAsString() : "";
         return THINK_BLOCK.matcher(content).replaceAll("").trim();
+    }
+
+    /** P5c: render ONLY actions pre-approved by the server mask so speech never contradicts action. */
+    private static String buildActionRules(int mask) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\nOptional action — ONLY if what they said clearly warrants it, append ONE tag at the VERY END:");
+        if ((mask & LlmJobPayload.ACT_GOTO_CAR) != 0) {
+            sb.append("\n- [ACTION:GOTO_CAR=bar|dining|cabins|outside|front|back] (go check a reported car)");
+        }
+        if ((mask & LlmJobPayload.ACT_FOLLOW) != 0) {
+            sb.append("\n- [ACTION:FOLLOW] (come with them if they asked)");
+        }
+        if ((mask & LlmJobPayload.ACT_STOP_FOLLOW) != 0) {
+            sb.append("\n- [ACTION:STOP_FOLLOW] (stop following them if they asked you to stay or split up)");
+        }
+        if ((mask & LlmJobPayload.ACT_LEAD_TO_CLUE) != 0) {
+            sb.append("\n- [ACTION:LEAD_TO_CLUE] (lead them to the body/clue you witnessed if they ask you to show them)");
+        }
+        if ((mask & LlmJobPayload.ACT_SUSPECT) != 0) {
+            sb.append("\n- [ACTION:SUSPECT=PlayerName] (mark someone they warned you about as suspicious)");
+        }
+        if ((mask & LlmJobPayload.ACT_VOUCH) != 0) {
+            sb.append("\n- [ACTION:VOUCH=PlayerName] (vouch for someone they vouched for)");
+        }
+        if ((mask & LlmJobPayload.ACT_BACK_AWAY) != 0) {
+            sb.append("\n- [ACTION:BACK_AWAY] (step away if they threaten you or creep you out)");
+        }
+        sb.append("\nOmit the tag if just talking.");
+        return sb.toString();
     }
 }

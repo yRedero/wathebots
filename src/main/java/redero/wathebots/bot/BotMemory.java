@@ -261,6 +261,45 @@ public class BotMemory {
         return Optional.ofNullable(sightings.get(playerId));
     }
 
+    /** P5c: all sightings within {@code maxAgeTicks}, sorted newest first (for MemoryDigest). */
+    public List<Sighting> recentSightings(long now, long maxAgeTicks) {
+        List<Sighting> out = new ArrayList<>();
+        for (Sighting s : sightings.values()) {
+            if (now - s.tick() <= maxAgeTicks) out.add(s);
+        }
+        out.sort(Comparator.comparingLong(Sighting::tick).reversed());
+        return out;
+    }
+
+    /** P5c: recent paired sightings within {@code maxAgeTicks}, sorted newest first. */
+    public List<PairObservation> recentPairs(long now, long maxAgeTicks) {
+        List<PairObservation> out = new ArrayList<>();
+        for (PairObservation p : pairs) {
+            if (now - p.tick() <= maxAgeTicks) out.add(p);
+        }
+        out.sort(Comparator.comparingLong(PairObservation::tick).reversed());
+        return out;
+    }
+
+    /** P5c: currently active suspected player UUIDs (ordered by confidence descending). */
+    public List<UUID> activeSuspectIds(long now) {
+        List<Map.Entry<UUID, Suspicion>> active = new ArrayList<>();
+        for (Map.Entry<UUID, Suspicion> e : seenKillers.entrySet()) {
+            if (now <= e.getValue().untilTick) active.add(e);
+        }
+        active.sort((a, b) -> Float.compare(b.getValue().confidence, a.getValue().confidence));
+        List<UUID> ids = new ArrayList<>(active.size());
+        for (var e : active) ids.add(e.getKey());
+        return ids;
+    }
+
+    /** P5c: observable reason string for an active suspicion (or empty string). */
+    public String suspicionReason(UUID playerId, long now) {
+        Suspicion s = seenKillers.get(playerId);
+        if (s == null || now > s.untilTick) return "";
+        return s.reason == null ? "" : s.reason;
+    }
+
     /** True only if {@code targetPos} lies within the bot's forward on-screen FOV cone. */
     public static boolean isInFieldOfView(ServerPlayerEntity observer, Vec3d targetPos) {
         Vec3d eye = observer.getEyePos();

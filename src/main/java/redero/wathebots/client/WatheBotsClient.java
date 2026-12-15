@@ -43,6 +43,7 @@ public class WatheBotsClient implements ClientModInitializer {
     private static int probeTicker;
     private static Boolean lastAdvertisedLlm;
     private static Boolean lastAdvertisedTts;
+    private static Boolean lastAdvertisedBusy;
 
     @Override
     public void onInitializeClient() {
@@ -74,6 +75,7 @@ public class WatheBotsClient implements ClientModInitializer {
             PhraseHudRenderer.clear();
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
+            lastAdvertisedBusy = null;
             probeTicker = 0;
             probeAndAdvertiseAsync(client, true);
         });
@@ -83,6 +85,7 @@ public class WatheBotsClient implements ClientModInitializer {
             ClientSttCapture.reset();
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
+            lastAdvertisedBusy = null;
         });
 
         // 1. Server dispatches a grounded LLM job to ONE opted-in client
@@ -161,18 +164,36 @@ public class WatheBotsClient implements ClientModInitializer {
             ClientVoiceConfig c = ClientVoiceConfig.get();
             boolean llmLive = c.enableLlmWorker && isEndpointReachable(c.llmEndpoint);
             boolean ttsWant = c.enableTts;
+            boolean busyNow = llmLive && ClientLlmWorker.isBusy();
             if (Boolean.valueOf(llmLive).equals(lastAdvertisedLlm)
-                    && Boolean.valueOf(ttsWant).equals(lastAdvertisedTts)) {
+                    && Boolean.valueOf(ttsWant).equals(lastAdvertisedTts)
+                    && Boolean.valueOf(busyNow).equals(lastAdvertisedBusy)) {
                 return;
             }
             client.execute(() -> {
                 if (ClientPlayNetworking.canSend(SpeechPayloads.SpeechCapabilityPayload.ID)) {
-                    ClientPlayNetworking.send(new SpeechPayloads.SpeechCapabilityPayload(llmLive, ttsWant));
+                    ClientPlayNetworking.send(new SpeechPayloads.SpeechCapabilityPayload(llmLive, ttsWant, busyNow));
                     lastAdvertisedLlm = llmLive;
                     lastAdvertisedTts = ttsWant;
-                    LOGGER.info("[wathebots-client] advertised capability: llm={} tts={}", llmLive, ttsWant);
+                    lastAdvertisedBusy = busyNow;
+                    LOGGER.info("[wathebots-client] advertised capability: llm={} tts={} busy={}", llmLive, ttsWant, busyNow);
                 }
             });
+        });
+    }
+
+    /** P5c: push an immediate busy-state update when ClientLlmWorker saturates or frees up. */
+    public static void notifyLlmBusyChanged() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || !Boolean.TRUE.equals(lastAdvertisedLlm)) return;
+        boolean busyNow = ClientLlmWorker.isBusy();
+        if (Boolean.valueOf(busyNow).equals(lastAdvertisedBusy)) return;
+        boolean ttsWant = Boolean.TRUE.equals(lastAdvertisedTts);
+        client.execute(() -> {
+            if (ClientPlayNetworking.canSend(SpeechPayloads.SpeechCapabilityPayload.ID)) {
+                ClientPlayNetworking.send(new SpeechPayloads.SpeechCapabilityPayload(true, ttsWant, busyNow));
+                lastAdvertisedBusy = busyNow;
+            }
         });
     }
 

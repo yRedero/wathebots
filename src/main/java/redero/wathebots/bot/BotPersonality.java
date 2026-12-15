@@ -82,4 +82,21 @@ public class BotPersonality {
                 "quirk=%s gait=%s agg=%.2f cau=%.2f cur=%.2f skl=%.2f std=%.2f soc=%.2f crz=%.2f",
                 quirk, gait, aggression, caution, curiosity, skill, steadiness, socialness, crazy);
     }
+
+    /** P5c: plain-English personality traits for LLM prompts (never raw float dumps). */
+    public String naturalTraits() {
+        java.util.List<String> traits = new java.util.ArrayList<>(4);
+        traits.add(caution >= 0.65f ? "cautious" : (caution <= 0.35f ? "bold" : "steady"));
+        traits.add(curiosity >= 0.65f ? "observant" : (curiosity <= 0.35f ? "unbothered" : "alert"));
+        traits.add(socialness >= 0.65f ? "chatty" : (socialness <= 0.35f ? "quiet" : "casual"));
+        switch (quirk) {
+            case PARANOID -> traits.add("suspicious");
+            case NOSY -> traits.add("nosy");
+            case RUNNER -> traits.add("jumpy");
+            case SLOW -> traits.add("laid-back");
+            case SHARP -> traits.add("blunt");
+            case CALM -> traits.add("dry-humored");
+        }
+        return String.join(", ", traits);
+    }
 }

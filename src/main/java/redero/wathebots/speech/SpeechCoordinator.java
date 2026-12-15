@@ -10,6 +10,7 @@ import redero.wathebots.bot.BotRegistry;
 import redero.wathebots.config.BotConfig;
 import redero.wathebots.net.SpeechPayloads;
 import redero.wathebots.net.SpeechPayloads.BotUtterancePayload;
+import redero.wathebots.net.SpeechPayloads.LlmJobPayload;
 import redero.wathebots.net.SpeechPayloads.SpeechResultPayload;
 import redero.wathebots.speech.SpeechScheduler.Lane;
 import redero.wathebots.speech.SpeechScheduler.Priority;
@@ -123,6 +124,37 @@ public final class SpeechCoordinator {
             Priority priority,
             boolean greeting,
             String areaHint) {
+        byte mode = promptedById != null ? LlmJobPayload.MODE_CONVERSATION
+                : (priority == Priority.P0_INTERRUPT || priority == Priority.P2_REACTIVE
+                ? LlmJobPayload.MODE_REACTION : LlmJobPayload.MODE_REPORT);
+        ServerPlayerEntity partner = (promptedById != null && speaker.bot.getServer() != null)
+                ? speaker.bot.getServer().getPlayerManager().getPlayer(promptedById) : null;
+        long now = speaker.bot.getServerWorld() != null ? speaker.bot.getServerWorld().getTime() : 0L;
+        boolean isPersuasion = clueType != null && clueType.startsWith("PERSUASION_");
+        int mask = (promptedById != null && !isPersuasion)
+                ? computeAllowedActionsMask(speaker, partner, "", now) : 0;
+        requestSpeech(speaker, tone, clueType, subject, detail, heardPrompt, phraseKey,
+                promptedById, maxRange, priority, greeting, areaHint, mode, "", mask, 0);
+    }
+
+    /** P5c full form with explicit LLM mode, intent, server-pre-gated action mask, and DialogueSession id. */
+    public static void requestSpeech(
+            BotController speaker,
+            String tone,
+            String clueType,
+            String subject,
+            String detail,
+            String heardPrompt,
+            String phraseKey,
+            UUID promptedById,
+            float maxRange,
+            Priority priority,
+            boolean greeting,
+            String areaHint,
+            byte mode,
+            String intent,
+            int allowedActionsMask,
+            int sessionId) {
         MinecraftServer server = speaker.bot.getServer();
         if (server == null) return;
         long now = speaker.bot.getServerWorld().getTime();
@@ -144,7 +176,23 @@ public final class SpeechCoordinator {
                 now,
                 speaker,
                 tone, clueType, subject, detail, heardPrompt,
-                phraseKey, promptedById, maxRange, greeting, areaHint));
+                phraseKey, promptedById, maxRange, greeting, areaHint,
+                mode, intent, allowedActionsMask, sessionId));
+    }
+
+    /** P5c: server-side action pre-gating (expanded with STOP_FOLLOW / LEAD_TO_CLUE in Commit 7). */
+    public static int computeAllowedActionsMask(BotController bot, ServerPlayerEntity partner, String intent, long now) {
+        if (bot == null) return 0;
+        int mask = LlmJobPayload.ACT_GOTO_CAR | LlmJobPayload.ACT_SUSPECT
+                | LlmJobPayload.ACT_VOUCH | LlmJobPayload.ACT_BACK_AWAY;
+        if (partner != null) {
+            boolean suspected = bot.memory.isSuspectedKiller(partner.getUuid(), now);
+            boolean isKiller = bot.role != null && bot.role.canUseKiller();
+            if (isKiller || (!suspected && bot.memory.getTrust(partner.getUuid()) >= 0.35f)) {
+                mask |= LlmJobPayload.ACT_FOLLOW;
+            }
+        }
+        return mask;
     }
 
     /** Called when an assigned client returns a generated line via {@link SpeechResultPayload}. */
@@ -158,7 +206,8 @@ public final class SpeechCoordinator {
      * Sanitize a raw LLM line, execute any {@code [ACTION:...]} directive and broadcast
      * the final utterance. Returns the clean text, or {@code null} when nothing survived.
      */
-    static String processLlmResult(MinecraftServer server, ServerPlayerEntity fromClient, SpeechJob job, String raw) {
+    static String processLlmResult(MinecraftServer server, ServerPlayerEntity fromClient,
+                                   SpeechJob job, String raw, String digest, int retries) {
         // Extract optional [ACTION:...] directive before stripping it out of the spoken text
         String actionSpec = null;
         String body = raw;

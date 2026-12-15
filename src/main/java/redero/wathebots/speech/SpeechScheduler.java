@@ -72,10 +72,14 @@ public final class SpeechScheduler {
             boolean greeting,
             boolean opening,
             Vec3d originPos,
-            String originArea
+            String originArea,
+            byte mode,
+            String intent,
+            int allowedActionsMask,
+            int sessionId
     ) {}
 
-    private record PendingLlm(SpeechJob job, long dispatchedTick) {}
+    private record PendingLlm(SpeechJob job, long dispatchedTick, UUID workerId, int retries, String digest) {}
 
     private static final Object LOCK = new Object();
     private static final Deque<SpeechJob> QUEUE = new ArrayDeque<>();
@@ -128,6 +132,7 @@ public final class SpeechScheduler {
         LAST_SPOKE.clear();
         OPENING_QUEUED.clear();
         SpeechNlu.clear(); // P5b: per-round addressing/testimony telemetry & cooldowns
+        DialogueSession.clear(); // P5c: per-round multi-turn dialogue sessions
         lastOpeningTick = Long.MIN_VALUE / 4;
         lastP0Tick = Long.MIN_VALUE / 4;
         roundStartTick = now;
@@ -161,6 +166,7 @@ public final class SpeechScheduler {
         FIRST_WORDS.clear();
         OPENING_QUEUED.clear();
         PhraseBank.clear();
+        DialogueSession.clear();
         roundStartTick = Long.MIN_VALUE / 4;
         lastOpeningTick = Long.MIN_VALUE / 4;
         lastP0Tick = Long.MIN_VALUE / 4;
@@ -215,6 +221,20 @@ public final class SpeechScheduler {
             Priority priority, Lane lane, long createdTick, BotController speaker,
             String tone, String clueType, String subject, String detail, String heardPrompt,
             String phraseKey, UUID promptedById, float maxRange, boolean greeting, String areaHint) {
+        byte defaultMode = promptedById != null ? LlmJobPayload.MODE_CONVERSATION
+                : (priority == Priority.P0_INTERRUPT || priority == Priority.P2_REACTIVE
+                ? LlmJobPayload.MODE_REACTION : LlmJobPayload.MODE_REPORT);
+        return newJob(priority, lane, createdTick, speaker, tone, clueType, subject, detail,
+                heardPrompt, phraseKey, promptedById, maxRange, greeting, areaHint,
+                defaultMode, "", 0, 0);
+    }
+
+    /** P5c full factory with explicit mode, intent, pre-gated action mask, and DialogueSession id. */
+    public static SpeechJob newJob(
+            Priority priority, Lane lane, long createdTick, BotController speaker,
+            String tone, String clueType, String subject, String detail, String heardPrompt,
+            String phraseKey, UUID promptedById, float maxRange, boolean greeting, String areaHint,
+            byte mode, String intent, int allowedActionsMask, int sessionId) {
         boolean opening = !SPOKEN_THIS_ROUND.containsKey(speaker.bot.getUuid());
         // Dequeue-time spatial validity (P5a.2): proximity keys remember where the moment happened.
         Vec3d origin = null;
@@ -226,7 +246,8 @@ public final class SpeechScheduler {
         if (areaHint != null && !areaHint.isBlank()) area = areaHint;
         return new SpeechJob(SEQ.incrementAndGet(), priority, lane, createdTick, speaker,
                 tone, clueType, subject, detail, heardPrompt, phraseKey, promptedById,
-                maxRange, greeting, opening, origin, area);
+                maxRange, greeting, opening, origin, area, mode,
+                intent == null ? "" : intent, allowedActionsMask, sessionId);
     }
 
     // ------------------------------------------------------------------ ticking
@@ -252,12 +273,29 @@ public final class SpeechScheduler {
             });
         }
 
-        // 2. In-flight LLM jobs past their timeout fall back to a Lane-S shrug (B.1).
+        // 2. P5c: expire idle DialogueSessions & retry/shrug timed-out in-flight LLM jobs.
+        DialogueSession.tick(now);
         int timeout = Math.max(20, cfg.speechLlmTimeoutTicks);
         for (Map.Entry<String, PendingLlm> e : PENDING.entrySet()) {
-            if (now - e.getValue().dispatchedTick() > timeout) {
-                PENDING.remove(e.getKey());
-                playShrug(e.getValue().job(), now);
+            PendingLlm p = e.getValue();
+            if (now - p.dispatchedTick() > timeout) {
+                if (PENDING.remove(e.getKey(), p)) {
+                    MinecraftServer srv = p.job().speaker() != null && p.job().speaker().bot != null
+                            ? p.job().speaker().bot.getServer() : null;
+                    // One failover retry on a different online worker before shrugging
+                    ServerPlayerEntity failover = (p.retries() < 1 && srv != null)
+                            ? pickWorker(srv, p.workerId()) : null;
+                    if (failover != null && !failover.getUuid().equals(p.workerId())) {
+                        LlmJobPayload retryPayload = buildLlmJob(p.job(), now);
+                        if (retryPayload != null && SpeechPayloads.sendLlmJob(failover, retryPayload)) {
+                            PENDING.put(retryPayload.requestId(),
+                                    new PendingLlm(p.job(), now, failover.getUuid(), p.retries() + 1, retryPayload.digest()));
+                            continue;
+                        }
+                    }
+                    playShrug(p.job(), now);
+                    DialogueSession.onTimeoutOrAbort(p.job().speaker(), p.job().promptedById(), p.job().sessionId(), now);
+                }
             }
         }
 
@@ -299,22 +337,24 @@ public final class SpeechScheduler {
             return;
         }
 
-        // Conversational lane: dispatch to a client LLM worker, or shrug when none is online.
+        // Conversational lane: dispatch to an idle-preferred client LLM worker, or shrug when none is online.
         MinecraftServer server = job.speaker().bot.getServer();
-        ServerPlayerEntity worker = server != null ? pickWorker(server) : null;
+        ServerPlayerEntity worker = server != null ? pickWorker(server, null) : null;
         if (worker == null) {
             playShrug(job, now);
+            DialogueSession.onTimeoutOrAbort(job.speaker(), job.promptedById(), job.sessionId(), now);
             return;
         }
 
-        LlmJobPayload payload = buildLlmJob(job);
+        LlmJobPayload payload = buildLlmJob(job, now);
         if (payload != null && SpeechPayloads.sendLlmJob(worker, payload)) {
-            PENDING.put(payload.requestId(), new PendingLlm(job, now));
+            PENDING.put(payload.requestId(), new PendingLlm(job, now, worker.getUuid(), 0, payload.digest()));
             LANE_C_DISPATCHED.incrementAndGet();
             recordSpoke(job, now);
             noteWindow(job, now);
         } else {
             playShrug(job, now);
+            DialogueSession.onTimeoutOrAbort(job.speaker(), job.promptedById(), job.sessionId(), now);
         }
     }
 
@@ -331,8 +371,37 @@ public final class SpeechScheduler {
     public static void onLlmResult(MinecraftServer server, ServerPlayerEntity fromClient, SpeechResultPayload result) {
         PendingLlm pending = PENDING.remove(result.requestId());
         if (pending == null || result.text() == null) return;
-        String clean = SpeechCoordinator.processLlmResult(server, fromClient, pending.job(), result.text());
-        if (clean != null) LANE_C_COMPLETED.incrementAndGet();
+        long now = server != null && server.getOverworld() != null ? server.getOverworld().getTime() : lastNow;
+        String clean = SpeechCoordinator.processLlmResult(
+                server, fromClient, pending.job(), result.text(), pending.digest(), pending.retries());
+        if (clean != null) {
+            LANE_C_COMPLETED.incrementAndGet();
+            DialogueSession.recordBotReply(pending.job().speaker(), pending.job().promptedById(),
+                    pending.job().sessionId(), clean, now);
+        } else {
+            DialogueSession.onTimeoutOrAbort(pending.job().speaker(), pending.job().promptedById(),
+                    pending.job().sessionId(), now);
+        }
+    }
+
+    /** P5c: resubmit a leak-guard rewrite attempt once before falling back to a safe shrug. */
+    static boolean retryRewrite(MinecraftServer server, SpeechJob job, String hint, int prevRetries, long now) {
+        if (server == null || job == null || prevRetries >= 1) return false;
+        ServerPlayerEntity worker = pickWorker(server, null);
+        if (worker == null) return false;
+        String mergedDetail = (job.detail() == null || job.detail().isBlank() ? "" : job.detail() + " | ") + hint;
+        SpeechJob rewritten = new SpeechJob(
+                job.seq(), job.priority(), job.lane(), job.createdTick(), job.speaker(),
+                job.tone(), job.clueType(), job.subject(), mergedDetail, job.heardPrompt(),
+                job.phraseKey(), job.promptedById(), job.maxRange(), job.greeting(),
+                job.opening(), job.originPos(), job.originArea(), job.mode(),
+                job.intent(), 0, job.sessionId());
+        LlmJobPayload payload = buildLlmJob(rewritten, now);
+        if (payload != null && SpeechPayloads.sendLlmJob(worker, payload)) {
+            PENDING.put(payload.requestId(), new PendingLlm(rewritten, now, worker.getUuid(), prevRetries + 1, payload.digest()));
+            return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ admission rules
@@ -351,6 +420,11 @@ public final class SpeechScheduler {
             if (j.priority() == Priority.P0_INTERRUPT) {
                 if (now - lastP0Tick < P0_GLOBAL_GAP_TICKS) continue;
             } else {
+                // P5c: suppress Lane-S ambient chatter while this bot is focused in an active player conversation
+                if (j.priority() == Priority.P4_AMBIENT && j.speaker() != null
+                        && j.speaker().isInConversationFocus(now)) {
+                    continue;
+                }
                 // Lobby phase (P5a.2): at most one utterance per 20 s, and only P1+ counts as
                 // addressed — ambient/reactive chatter waits for the round.
                 if (lobby && j.priority().ordinal() >= Priority.P2_REACTIVE.ordinal() && lobbyRecent >= 1) continue;
@@ -595,25 +669,42 @@ public final class SpeechScheduler {
         return best;
     }
 
-    private static ServerPlayerEntity pickWorker(MinecraftServer server) {
+    /** P5c: prefer idle workers first; optionally avoid {@code excludeWorkerId} during timeout failover. */
+    private static ServerPlayerEntity pickWorker(MinecraftServer server, UUID excludeWorkerId) {
         List<UUID> workers = SpeechPayloads.llmClients();
         if (workers.isEmpty()) return null;
         int start = Math.floorMod((int) SEQ.get(), workers.size());
+        ServerPlayerEntity busyFallback = null;
+        ServerPlayerEntity excludedFallback = null;
         for (int i = 0; i < workers.size(); i++) {
             UUID wid = workers.get((start + i) % workers.size());
             ServerPlayerEntity candidate = server.getPlayerManager().getPlayer(wid);
-            if (candidate != null && candidate.networkHandler != null) return candidate;
+            if (candidate == null || candidate.networkHandler == null) continue;
+            if (excludeWorkerId != null && wid.equals(excludeWorkerId)) {
+                if (excludedFallback == null) excludedFallback = candidate;
+                continue;
+            }
+            if (!SpeechPayloads.isWorkerBusy(wid)) return candidate;
+            if (busyFallback == null) busyFallback = candidate;
         }
-        return null;
+        return busyFallback != null ? busyFallback : excludedFallback;
     }
 
-    private static LlmJobPayload buildLlmJob(SpeechJob job) {
+    private static LlmJobPayload buildLlmJob(SpeechJob job, long now) {
         BotController speaker = job.speaker();
         BotConfig cfg = BotConfig.get();
-        String personaTag = speaker.personality.summary();
+        String personaTag = speaker.personality.naturalTraits();
         String fullDetail = "Location=" + speaker.describeSpatialContext()
                 + (job.detail() == null || job.detail().isBlank() ? "" : " | " + job.detail());
         if (fullDetail.length() > 256) fullDetail = fullDetail.substring(0, 256);
+
+        ServerPlayerEntity partner = (job.promptedById() != null && speaker.bot.getServer() != null)
+                ? speaker.bot.getServer().getPlayerManager().getPlayer(job.promptedById()) : null;
+        String digest = MemoryDigest.build(speaker, partner, job.intent(), now);
+        List<String> history = job.promptedById() != null
+                ? DialogueSession.recentHistory(speaker.bot.getUuid(), job.promptedById())
+                : List.of();
+
         String requestId = UUID.randomUUID().toString();
         return new LlmJobPayload(
                 requestId,
@@ -626,7 +717,13 @@ public final class SpeechScheduler {
                 fullDetail,
                 SpeechCoordinator.summarizeClues(speaker.memory),
                 job.heardPrompt() == null ? "" : (job.heardPrompt().length() > 256 ? job.heardPrompt().substring(0, 256) : job.heardPrompt()),
-                cfg.speechLanguage == null ? "en" : cfg.speechLanguage);
+                cfg.speechLanguage == null ? "en" : cfg.speechLanguage,
+                job.mode(),
+                job.intent() == null ? "" : job.intent(),
+                job.allowedActionsMask(),
+                job.sessionId(),
+                digest,
+                history);
     }
 
     private static long ttlTicks(Priority p) {

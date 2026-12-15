@@ -159,6 +159,12 @@ public class BotController {
     // 1-on-1 isolation unease (alone with just 1 other alive player in FOV)
     public UUID tenseWithUuid;
 
+    // P5c: provisional conversation focus lock + visited area trail + last witnessed body/clue position
+    private UUID conversationFocusId;
+    private long conversationFocusUntilTick = 0L;
+    private final java.util.Deque<String> visitedAreas = new java.util.ArrayDeque<>(6);
+    private Vec3d lastBodyOrCluePos;
+
     // P5B4: fair self-poison awareness & tainted food/drink/bed avoidance (never reads poisoner UUID)
     private BlockPos lastConsumedPos;
     private String lastConsumedType;
@@ -239,6 +245,10 @@ public class BotController {
         this.sneakTapWindow.clear();
         this.greetingCooldown.clear();
         this.tenseWithUuid = null;
+        this.conversationFocusId = null;
+        this.conversationFocusUntilTick = 0L;
+        this.visitedAreas.clear();
+        this.lastBodyOrCluePos = null;
         this.lastConsumedPos = null;
         this.lastConsumedType = null;
         this.lastConsumedArea = null;
@@ -449,7 +459,17 @@ public class BotController {
 
         // Periodic LOS perception scan (staggered across bots)
         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
-            memory.scan(bot, bot.getServerWorld().getTime());
+            long scanNow = bot.getServerWorld().getTime();
+            memory.scan(bot, scanNow);
+            recordVisitedArea();
+            var unseenBody = memory.nearestUnseenBody();
+            if (unseenBody != null) {
+                lastBodyOrCluePos = unseenBody.getPos();
+                boolean skeleton = BotMemory.isBodySkeleton(unseenBody);
+                memory.addClue("BODY_FOUND", "body",
+                        (skeleton ? "an old skeleton" : "a fresh body") + " in " + describePosArea(unseenBody.getBlockPos()),
+                        scanNow, 1.0f);
+            }
             checkOutsideSuspicion();
             updateIsolationAlert();
             checkOpenExteriorDoorCuriosity();
@@ -481,6 +501,11 @@ public class BotController {
         // Active LLM-chosen directive (following a player or heading to inspect a reported wagon),
         // yielding immediately if we spot a knife threat or an unseen corpse at the scene!
         if (tickLlmDirective()) {
+            return;
+        }
+
+        // P5c: provisional conversation focus — pause wandering & face the speaker while replying
+        if (tickConversationFocus()) {
             return;
         }
 
@@ -522,6 +547,8 @@ public class BotController {
                         steering.triggerPeaceSign();
                         steering.triggerHeadNod();
                         memory.adjustTrust(id, 0.12f);
+                        memory.addClue("PEACE_GREET", other.getName().getString(),
+                                "friendly crouch-greet in " + currentAreaName(), now, 0.65f);
                     } else {
                         steering.triggerHeadShake();
                     }
@@ -998,6 +1025,11 @@ public class BotController {
         steering.setSuppressDoorAutoOpen(false);
         steering.holdStill(false);
         redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
+    }
+
+    /** P5c: public blackout check for MemoryDigest grounding. */
+    public boolean isBlackoutActivePublic() {
+        return isBlackoutActive();
     }
 
     private boolean isBlackoutActive() {
@@ -1912,6 +1944,69 @@ public class BotController {
                 moveTo(helpTarget, true);
             }
         }
+    }
+
+    /** P5c: record distinct train car/area transitions for truthful alibis in MemoryDigest. */
+    private void recordVisitedArea() {
+        String area = currentAreaName();
+        if (area == null || area.isBlank() || "the train".equals(area)) return;
+        if (!area.equals(visitedAreas.peekLast())) {
+            visitedAreas.addLast(area);
+            while (visitedAreas.size() > 5) visitedAreas.removeFirst();
+        }
+    }
+
+    public List<String> recentVisitedAreas() {
+        return List.copyOf(visitedAreas);
+    }
+
+    public Vec3d lastBodyOrCluePos() {
+        return lastBodyOrCluePos;
+    }
+
+    public void noteBodyOrCluePos(Vec3d pos) {
+        if (pos != null) this.lastBodyOrCluePos = pos;
+    }
+
+    /** P5c: hold this bot attentive & facing {@code speakerId} while Ollama generates or awaits a follow-up. */
+    public void enterConversationFocus(UUID speakerId, int durationTicks) {
+        if (speakerId == null || bot.getServerWorld() == null) return;
+        this.conversationFocusId = speakerId;
+        this.conversationFocusUntilTick = bot.getServerWorld().getTime() + Math.max(20, durationTicks);
+    }
+
+    public void clearConversationFocus() {
+        this.conversationFocusId = null;
+        this.conversationFocusUntilTick = 0L;
+    }
+
+    public boolean isInConversationFocus(long now) {
+        return conversationFocusId != null && now < conversationFocusUntilTick;
+    }
+
+    private boolean tickConversationFocus() {
+        if (conversationFocusId == null) return false;
+        long now = bot.getServerWorld().getTime();
+        if (now >= conversationFocusUntilTick || bot.isSleeping()) {
+            clearConversationFocus();
+            return false;
+        }
+        // Immediately drop focus for lethal emergencies or unseen bodies
+        if (memory.nearestUnseenBody() != null || memory.nearestVisibleKnifeHolder(bot).isPresent()) {
+            clearConversationFocus();
+            return false;
+        }
+        ServerPlayerEntity speaker = bot.getServer() != null
+                ? bot.getServer().getPlayerManager().getPlayer(conversationFocusId) : null;
+        if (speaker == null || !speaker.isAlive() || speaker.isSpectator()
+                || bot.squaredDistanceTo(speaker) > 14.0 * 14.0) {
+            clearConversationFocus();
+            return false;
+        }
+        // Pause wandering and smoothly face the speaker
+        steering.stop();
+        steering.face(speaker.getEyePos());
+        return true;
     }
 
     /** Called on server thread when the bot's LLM chooses {@code [ACTION:FOLLOW]}. */
