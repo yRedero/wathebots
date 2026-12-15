@@ -27,7 +27,12 @@ public class BotMemory {
     private static final long SUSPECT_TTL_TICKS = 20L * 45L;
 
     public record Sighting(UUID playerId, String name, Vec3d pos, long tick,
-                           boolean holdingKnife, boolean holdingGun) {}
+                           boolean holdingKnife, boolean holdingGun) {
+        /** Convenience alias for the poison-awareness call sites (P5b4). */
+        public UUID uuid() {
+            return playerId;
+        }
+    }
 
     /** Structured talking point / clue stored for later deduction or SpeechIntent serialization. */
     public record Clue(String type, String subject, String detail, long tick, float confidence) {}

@@ -1806,6 +1806,13 @@ public class BotController {
         return describePosArea(bot.getBlockPos());
     }
 
+    /** Roof check for the position description (P5b4 integration fix: the delivered
+     *  call site used a no-arg {@code isOnRoof()} that was never shipped). */
+    private boolean isOnRoofAt(BlockPos pos) {
+        TrainNavGrid g = NavGridManager.get();
+        return g != null && g.isComplete() && g.isOnRoof(pos);
+    }
+
     public String describePosArea(BlockPos pos) {
         if (pos == null) return "the train";
         TrainNavGrid grid = NavGridManager.get();
@@ -1836,7 +1843,7 @@ public class BotController {
             sb.append(", lying in bed");
         } else if (bot.hasVehicle() || seated) {
             sb.append(", seated");
-        } else if (isOnRoof()) {
+        } else if (isOnRoofAt(bot.getBlockPos())) {
             sb.append(", outside");
         } else if (steering.hasTarget()) {
             sb.append(", walking");
