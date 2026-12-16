@@ -37,7 +37,14 @@ public final class PhraseHudRenderer {
     private static final long FADE_DURATION_MS = 900L;
     private static final int MAX_CHUNK_CHARS = 48;
     private static final int LINE_HEIGHT = 13;
-    private static final float HUD_Z_OFFSET = 350.0f;
+    /**
+     * MC 1.21.1's {@code InGameHud} {@code LayeredDrawer} steps Z by +200 per layer (placing
+     * {@code ChatHud} around z = +600..+1400 and writing chat background boxes to the depth buffer),
+     * then pops back to z = 0 before {@code HudRenderCallback} runs. Translating to +3500 keeps the
+     * phrase overlay strictly in front of ChatHud (avoiding depth-test vanishing where chat sits)
+     * while staying well inside MC's [-21000, -1000] GUI depth frustum (-11000 + 3500 = -7500).
+     */
+    private static final float HUD_Z_OFFSET = 3500.0f;
 
     private record QueuedPhrase(String speaker, String phrase, Formatting speakerColor, long releaseAtMs) {}
     private record ActiveLine(String speaker, String phrase, Formatting speakerColor, long shownAtMs) {}
@@ -203,7 +210,7 @@ public final class PhraseHudRenderer {
         TextRenderer tr = client.textRenderer;
         int screenW = context.getScaledWindowWidth();
         int screenH = context.getScaledWindowHeight();
-        // Centered above the hotbar band; lifted slightly higher & rendered at z=+350 so chat never covers it.
+        // Centered above the hotbar band; rendered at z=+3500 (+3501 text) so ChatHud's depth buffer never clips it.
         int bottomY = screenH - 64;
 
         context.getMatrices().push();
@@ -238,7 +245,10 @@ public final class PhraseHudRenderer {
 
                 drawBackdrop(context, x - 5, y - 2, x + width + 5, y + 10, alphaFrac);
                 int color = (alpha << 24) | 0xFFFFFF;
+                context.getMatrices().push();
+                context.getMatrices().translate(0.0f, 0.0f, 1.0f);
                 context.drawTextWithShadow(tr, formatted, x, y, color);
+                context.getMatrices().pop();
             }
 
             if (statusSnapshot != null) {
@@ -251,7 +261,10 @@ public final class PhraseHudRenderer {
                     int sx = (screenW - sw) / 2;
                     int sy = screenH - 46;
                     drawBackdrop(context, sx - 5, sy - 2, sx + sw + 5, sy + 10, sAlphaFrac);
+                    context.getMatrices().push();
+                    context.getMatrices().translate(0.0f, 0.0f, 1.0f);
                     context.drawTextWithShadow(tr, statusSnapshot, sx, sy, (sAlpha << 24) | 0xFFFFFF);
+                    context.getMatrices().pop();
                 }
             }
         } finally {
