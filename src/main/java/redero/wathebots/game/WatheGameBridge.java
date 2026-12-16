@@ -31,10 +31,29 @@ public final class WatheGameBridge {
         GameEvents.ON_GAME_STOP.register(WatheGameBridge::onGameStop);
         GameEvents.ON_FINISH_FINALIZE.register(WatheGameBridge::onFinishFinalize);
 
-        // --- doors: in "event" mode bots may open locked doors (OR-semantics); in "keys" mode they must hold the key ---
-        AllowPlayerOpenLockedDoor.EVENT.register(player ->
-                BotRegistry.isBot(player)
-                        && !"keys".equalsIgnoreCase(redero.wathebots.config.BotConfig.get().doorMode));
+        // --- doors: in "event" mode bots may open locked cabin doors; NEVER bypass WATHE's crowbar lock on TrainDoorBlock ---
+        AllowPlayerOpenLockedDoor.EVENT.register(player -> {
+            if (!BotRegistry.isBot(player)) return false;
+            if ("keys".equalsIgnoreCase(redero.wathebots.config.BotConfig.get().doorMode)) return false;
+            if (dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(player.getWorld()).getSpeed() > 0) {
+                net.minecraft.util.math.Vec3d eye = player.getEyePos();
+                net.minecraft.util.math.Vec3d end = eye.add(
+                        net.minecraft.util.math.Vec3d.fromPolar(player.getPitch(), player.getYaw()).multiply(5.0));
+                net.minecraft.util.hit.BlockHitResult hit = player.getWorld().raycast(
+                        new net.minecraft.world.RaycastContext(
+                                eye,
+                                end,
+                                net.minecraft.world.RaycastContext.ShapeType.OUTLINE,
+                                net.minecraft.world.RaycastContext.FluidHandling.NONE,
+                                player));
+                if (hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK
+                        && player.getWorld().getBlockState(hit.getBlockPos()).getBlock()
+                                instanceof dev.doctor4t.wathe.block.TrainDoorBlock) {
+                    return false;
+                }
+            }
+            return true;
+        });
 
         LOGGER.info("[wathebots] game bridge registered");
     }

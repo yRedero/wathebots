@@ -58,6 +58,8 @@ public final class TrainNavGrid {
     public static final byte F_STEP = 16;
     /** Exterior/roof/ladder cells (y above main interior deck): gated per-role in A*. */
     public static final byte F_ROOF = 32;
+    /** Exterior crowbar-locked {@link dev.doctor4t.wathe.block.TrainDoorBlock}: never an A* portal or component bridge. */
+    public static final byte F_TRAIN_DOOR = 64;
 
     private static final int MAX_HEIGHT = 18;
     private static final long MAX_CELLS = 600_000L;
@@ -207,6 +209,7 @@ public final class TrainNavGrid {
         for (int idx = 0; idx < cells.length; idx++) {
             byte srcFlags = cells[idx];
             if ((srcFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+            if ((srcFlags & F_TRAIN_DOOR) != 0) continue;
             BlockPos p = posOf(idx);
             int x = p.getX(), y = p.getY(), z = p.getZ();
             int mask = 0;
@@ -226,6 +229,7 @@ public final class TrainNavGrid {
                     if (!contains(nx, ny, nz)) continue;
                     byte dstFlags = cells[index(nx, ny, nz)];
                     if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+                    if ((dstFlags & F_TRAIN_DOOR) != 0) continue;
                     if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
                     if (!diag && ((srcFlags & F_DOOR) != 0 || (dstFlags & F_DOOR) != 0)) {
                         passable = true;
@@ -342,6 +346,7 @@ public final class TrainNavGrid {
         for (int idx = 0; idx < cells.length; idx++) {
             if (comp[idx] != 0) continue;
             if ((cells[idx] & (F_WALKABLE | F_DOOR)) == 0) continue;
+            if ((cells[idx] & F_TRAIN_DOOR) != 0) continue;
             nextId++;
             int head = 0, tail = 0;
             comp[idx] = nextId;
@@ -360,6 +365,7 @@ public final class TrainNavGrid {
                             if (comp[nIdx] != 0) continue;
                             byte dstFlags = cells[nIdx];
                             if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+                            if ((dstFlags & F_TRAIN_DOOR) != 0) continue;
                             if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
                             if (dx != 0 || dz != 0) {
                                 if (!canCrossHorizontal(p.getX(), p.getY(), p.getZ(), dx, dz)) continue;
@@ -782,7 +788,11 @@ public final class TrainNavGrid {
             }
 
             if (state.getBlock() instanceof DoorPartBlock) {
-                cells[idx] |= F_DOOR;
+                boolean trainDoor = state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock;
+                cells[idx] |= trainDoor ? (byte) (F_DOOR | F_TRAIN_DOOR) : F_DOOR;
+                if (trainDoor) {
+                    exteriorRoofDoors.add(feet.toImmutable());
+                }
                 doorCount++;
                 if (!doorKeys.containsKey(idx)) {
                     // the block entity sits on the lower half of a double-tall door
@@ -934,11 +944,22 @@ public final class TrainNavGrid {
     }
 
     public boolean isWalkable(int x, int y, int z) {
-        return (flagsAt(x, y, z) & (F_WALKABLE | F_DOOR)) != 0;
+        byte f = flagsAt(x, y, z);
+        return (f & F_TRAIN_DOOR) == 0 && (f & (F_WALKABLE | F_DOOR)) != 0;
     }
 
     public boolean isDoor(int x, int y, int z) {
         return (flagsAt(x, y, z) & F_DOOR) != 0;
+    }
+
+    public boolean isTrainDoor(int x, int y, int z) {
+        return (flagsAt(x, y, z) & F_TRAIN_DOOR) != 0;
+    }
+
+    public boolean isTrainDoor(BlockPos pos) {
+        if (pos == null) return false;
+        return isTrainDoor(pos.getX(), pos.getY(), pos.getZ())
+                || isTrainDoor(pos.getX(), pos.getY() - 1, pos.getZ());
     }
 
     public String doorKeyName(int x, int y, int z) {

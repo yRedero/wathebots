@@ -214,6 +214,7 @@ public final class AsyncPathfinder {
                 if (!grid.contains(nx, ny, nz)) continue;
                 byte dstFlags = grid.flagsAt(nx, ny, nz);
                 if ((dstFlags & (TrainNavGrid.F_WALKABLE | TrainNavGrid.F_DOOR)) == 0) continue;
+                if ((dstFlags & TrainNavGrid.F_TRAIN_DOOR) != 0) continue; // crowbar-only exterior train door
                 if (!job.allowRoof() && (dstFlags & TrainNavGrid.F_ROOF) != 0) continue;
 
                 // locked-door gating (doors are portals; key name decides)

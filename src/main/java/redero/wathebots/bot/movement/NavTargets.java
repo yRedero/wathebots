@@ -216,6 +216,11 @@ public final class NavTargets {
             for (int dy = 0; dy <= 1; dy++) {
                 BlockPos pos = BlockPos.ofFloored(sx, origin.y + dy, sz);
                 BlockState state = world.getBlockState(pos);
+                // Exterior TrainDoorBlocks are locked by WATHE while the train is moving (crowbar-only).
+                if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                        && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0) {
+                    continue;
+                }
                 boolean isClosed = (state.getBlock() instanceof DoorPartBlock && !state.get(DoorPartBlock.OPEN))
                         || (state.getBlock() instanceof DoorBlock && !state.get(DoorBlock.OPEN));
                 if (isClosed && hasClearBlockSight(world, bot, pos)) {
@@ -326,6 +331,13 @@ public final class NavTargets {
      */
     public static boolean interactBlock(ServerPlayerEntity bot, BlockPos pos) {
         ServerWorld world = bot.getServerWorld();
+        BlockState targetState = world.getBlockState(pos);
+        if (targetState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                && !targetState.get(DoorPartBlock.OPEN)
+                && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0
+                && !bot.getMainHandStack().isOf(dev.doctor4t.wathe.index.WatheItems.LOCKPICK)) {
+            return false;
+        }
         if (!world.isChunkLoaded(pos)) return false;
         if (bot.getEyePos().squaredDistanceTo(pos.toCenterPos()) > 3.6 * 3.6) return false;
         if (!hasClearBlockSight(world, bot, pos)) return false;

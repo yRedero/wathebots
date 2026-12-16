@@ -1165,8 +1165,15 @@ public class BotController {
                                 redero.wathebots.game.WatheActions.tryCrowbarDoor(bot, roofRoute.doorPos());
                             } else if (roofForceOpen) {
                                 doorBe.toggle(false);
-                            } else {
+                            } else if (!(st.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock)
+                                    || dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() == 0) {
                                 NavTargets.interactBlock(bot, roofRoute.doorPos());
+                            } else {
+                                LOGGER.info("[wathebots] {} aborted exterior door open (crowbar required at {})",
+                                        name, roofRoute.doorPos());
+                                abortRoofRoute();
+                                if (behavior instanceof KillerBehavior kb) kb.onRoofAmbushFinished(this);
+                                return;
                             }
                         }
                     }

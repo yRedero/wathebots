@@ -451,7 +451,11 @@ public class Steering {
             if (door.isPresent()) {
                 BlockPos d = door.get();
                 var navGrid = redero.wathebots.nav.NavGridManager.get();
-                if (navGrid != null && navGrid.isExteriorRoofDoor(d)) {
+                BlockState dState = bot.getServerWorld().getBlockState(d);
+                boolean lockedTrainDoor = dState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                        && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(bot.getServerWorld()).getSpeed() > 0;
+                if (lockedTrainDoor
+                        || (navGrid != null && (navGrid.isExteriorRoofDoor(d) || navGrid.isTrainDoor(d)))) {
                     door = Optional.empty();
                 }
             }
