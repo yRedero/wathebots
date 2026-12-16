@@ -1,0 +1,11 @@
+{
+  "category.wathebots.voice": "Wathe Bots",
+  "key.wathebots.stt_ptt": "Push-to-Talk (Fallback STT)",
+  "key.wathebots.open_config": "Open Wathe Bots Config",
+  "screen.wathebots.config.title": "Wathe Bots \u2014 Configuration",
+  "screen.wathebots.config.tab.voice": "Voice & STT",
+  "screen.wathebots.config.tab.llm": "LLM & 3D TTS",
+  "screen.wathebots.config.tab.hud": "HUD & Subtitles",
+  "screen.wathebots.config.tab.server_bots": "Bots & Gameplay (Server)",
+  "screen.wathebots.config.tab.server_speech": "Speech & AI (Server)"
+}

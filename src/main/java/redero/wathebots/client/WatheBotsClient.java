@@ -1,6 +1,7 @@
 package redero.wathebots.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -39,7 +40,9 @@ import java.util.concurrent.CompletableFuture;
 public class WatheBotsClient implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-client");
     private static KeyBinding pttKey;
+    private static KeyBinding configKey;
     private static boolean wasPttDown;
+    private static boolean pendingOpenConfig;
     private static int probeTicker;
     private static Boolean lastAdvertisedLlm;
     private static Boolean lastAdvertisedTts;
@@ -56,17 +59,29 @@ public class WatheBotsClient implements ClientModInitializer {
         // Client alias /wbhudtest avoids shadowing server-side /wathebots subcommands;
         // server-side /wathebots hudtest also triggers this via HudTestPayload S2C!
         PhraseHudRenderer.init();
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-                dispatcher.register(ClientCommandManager.literal("wbhudtest").executes(ctx -> {
-                    PhraseHudRenderer.runHudTest();
-                    return 1;
-                })));
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+            dispatcher.register(ClientCommandManager.literal("wbhudtest").executes(ctx -> {
+                PhraseHudRenderer.runHudTest();
+                return 1;
+            }));
+            dispatcher.register(ClientCommandManager.literal("wbconfig").executes(ctx -> {
+                pendingOpenConfig = true;
+                return 1;
+            }));
+        });
 
         // P5B3: Rebound off V (Simple Voice Chat's default GUI keybind) to B for standalone fallback PTT
         pttKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.wathebots.stt_ptt",
                 InputUtil.Type.KEYSYM,
                 GLFW.GLFW_KEY_B,
+                "category.wathebots.voice"));
+
+        // P5d: Dedicated in-game Cloth Config keybind (works mid-round even when chat is disabled)
+        configKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.wathebots.open_config",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_RIGHT_BRACKET,
                 "category.wathebots.voice"));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
@@ -83,6 +98,8 @@ public class WatheBotsClient implements ClientModInitializer {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             PhraseHudRenderer.clear();
             ClientSttCapture.reset();
+            ClientServerConfigCache.clear();
+            pendingOpenConfig = false;
             lastAdvertisedLlm = null;
             lastAdvertisedTts = null;
             lastAdvertisedBusy = null;
@@ -127,11 +144,29 @@ public class WatheBotsClient implements ClientModInitializer {
             ctx.client().execute(PhraseHudRenderer::runHudTest);
         });
 
+        // 3c. P5d: server BotConfig snapshot + OP edit permission sync
+        ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.ServerConfigSyncPayload.ID, (payload, ctx) -> {
+            ClientServerConfigCache.update(payload.configJson(), payload.canEdit());
+            LOGGER.debug("[wathebots-client] synced server config (canEdit={})", payload.canEdit());
+        });
+
+        // 3d. P5d: /wathebots config S2C open-screen trigger
+        ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.OpenConfigPayload.ID, (payload, ctx) -> {
+            ctx.client().execute(() -> pendingOpenConfig = true);
+        });
+
         // 4. Per-client-tick: 3D OpenAL positions, phrase HUD, STT PTT + live meter, and 10s capability re-probe
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SpatialAudioEngine.tick(client);
             PhraseHudRenderer.tick(client);
             ClientSttCapture.tickHud(client);
+            while (configKey != null && configKey.wasPressed()) {
+                openConfigScreen(client);
+            }
+            if (pendingOpenConfig) {
+                pendingOpenConfig = false;
+                openConfigScreen(client);
+            }
             if (pttKey != null) {
                 boolean down = pttKey.isPressed();
                 if (down && !wasPttDown) ClientSttCapture.startRecording();
@@ -195,6 +230,38 @@ public class WatheBotsClient implements ClientModInitializer {
                 lastAdvertisedBusy = busyNow;
             }
         });
+    }
+
+    /** Returns true when Cloth Config is installed on the client. */
+    public static boolean isClothConfigLoaded() {
+        FabricLoader loader = FabricLoader.getInstance();
+        return loader.isModLoaded("cloth-config") || loader.isModLoaded("cloth-config2");
+    }
+
+    /** Opens the 5-tab Cloth Config screen, or shows an overlay notice if Cloth Config is missing. */
+    public static void openConfigScreen(MinecraftClient client) {
+        if (client == null) return;
+        if (!isClothConfigLoaded()) {
+            if (client.player != null) {
+                client.player.sendMessage(
+                        Text.literal("Wathe Bots: Install Cloth Config (15.x) to open the in-game settings screen.")
+                                .formatted(Formatting.RED),
+                        true);
+            }
+            return;
+        }
+        client.setScreen(WatheBotsConfigScreen.create(client.currentScreen));
+    }
+
+    /** Re-probes local LLM/TTS reachability immediately after saving the in-game config screen. */
+    public static void refreshCapabilityAfterConfigChange() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || client.getNetworkHandler() == null) return;
+        lastAdvertisedLlm = null;
+        lastAdvertisedTts = null;
+        lastAdvertisedBusy = null;
+        probeTicker = 0;
+        probeAndAdvertiseAsync(client, false);
     }
 
     private static boolean isEndpointReachable(String url) {

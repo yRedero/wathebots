@@ -32,6 +32,21 @@ repositories {
             includeGroup "de.maxhenkel.voicechat"
         }
     }
+    maven {
+        name = "Shedaniel"
+        url = "https://maven.shedaniel.me/"
+        content {
+            includeGroup "me.shedaniel.cloth"
+            includeGroup "dev.architectury"
+        }
+    }
+    maven {
+        name = "TerraformersMC"
+        url = "https://maven.terraformersmc.com/releases/"
+        content {
+            includeGroup "com.terraformersmc"
+        }
+    }
 }
 
 dependencies {
@@ -57,6 +72,14 @@ dependencies {
 
     // Simple Voice Chat API (optional soft-dependency for client mic capture; zero runtime requirement when absent)
     compileOnly "de.maxhenkel.voicechat:voicechat-api:2.5.0"
+
+    // Cloth Config (in-game config screen; already bundled in Harpy Express, soft-checked at runtime)
+    modImplementation("me.shedaniel.cloth:cloth-config-fabric:${project.cloth_config_version}") {
+        exclude(group: "net.fabricmc.fabric-api")
+    }
+
+    // ModMenu (optional config button integration on Mods screen)
+    modCompileOnly "com.terraformersmc:modmenu:${project.modmenu_version}"
 }
 
 def resourceProperties = [
