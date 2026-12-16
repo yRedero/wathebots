@@ -226,6 +226,21 @@ public final class NavTargets {
     }
 
     /**
+     * Normalize a WATHE {@link dev.doctor4t.wathe.block.SmallDoorBlock} (including {@link dev.doctor4t.wathe.block.TrainDoorBlock})
+     * position to its {@link net.minecraft.block.enums.DoubleBlockHalf#LOWER} half.
+     */
+    public static BlockPos lowerSmallDoorPos(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null || !world.isChunkLoaded(pos)) return pos;
+        BlockState st = world.getBlockState(pos);
+        if (st.getBlock() instanceof dev.doctor4t.wathe.block.SmallDoorBlock
+                && st.get(dev.doctor4t.wathe.block.SmallDoorBlock.HALF)
+                        == net.minecraft.block.enums.DoubleBlockHalf.UPPER) {
+            return pos.down();
+        }
+        return pos;
+    }
+
+    /**
      * If {@code pos} is one leaf of a side-by-side vanilla double door (two adjacent {@link DoorBlock}s
      * sharing the same Y and doorway facing axis), return the partner's LOWER {@link BlockPos}.
      */
@@ -310,7 +325,7 @@ public final class NavTargets {
         Vec3d origin = bot.getPos();
         double[] laterals = {0.0, -0.45, 0.45};
 
-        for (double dist = 0.65; dist <= 2.25; dist += 0.55) {
+        for (double dist = 0.45; dist <= 2.45; dist += 0.50) {
             for (double lat : laterals) {
                 double sx = origin.x + forward.x * dist + perp.x * lat;
                 double sz = origin.z + forward.z * dist + perp.z * lat;
@@ -318,8 +333,10 @@ public final class NavTargets {
                     BlockPos pos = BlockPos.ofFloored(sx, origin.y + dy, sz);
                     if (!world.isChunkLoaded(pos)) continue;
                     BlockState state = world.getBlockState(pos);
-                    // Exterior TrainDoorBlocks are locked by WATHE while the train is moving (crowbar-only).
+                    // Exterior TrainDoorBlocks are locked during an active round while moving (crowbar-only),
+                    // but bots open them freely by hand when boarding the train in the pre-game lobby.
                     if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                            && dev.doctor4t.wathe.cca.GameWorldComponent.KEY.get(world).isRunning()
                             && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0) {
                         continue;
                     }
@@ -327,8 +344,11 @@ public final class NavTargets {
                         continue;
                     }
                     if (state.getBlock() instanceof DoorPartBlock) {
-                        if (!state.get(DoorPartBlock.OPEN) && hasClearBlockSight(world, bot, pos)) {
-                            return Optional.of(pos);
+                        BlockPos lower = lowerSmallDoorPos(world, pos);
+                        BlockState lowerSt = world.getBlockState(lower);
+                        if (lowerSt.getBlock() instanceof DoorPartBlock && !lowerSt.get(DoorPartBlock.OPEN)
+                                && (hasClearBlockSight(world, bot, lower) || hasClearBlockSight(world, bot, lower.up()))) {
+                            return Optional.of(lower);
                         }
                     } else if (state.getBlock() instanceof DoorBlock) {
                         BlockPos lower = lowerVanillaDoorPos(world, pos);
@@ -472,5 +492,32 @@ public final class NavTargets {
         BlockHitResult hit = new BlockHitResult(pos.toCenterPos(), Direction.UP, pos, false);
         var res = bot.interactionManager.interactBlock(bot, world, bot.getMainHandStack(), Hand.MAIN_HAND, hit);
         return res.isAccepted() || state.getBlock() instanceof WatheButtonBlock;
+    }
+
+    /**
+     * Reliably right-click a 2-block-tall door (checking LOS on both LOWER and UPPER halves so
+     * bots stepping up from a lower station platform can open stationary {@code TrainDoorBlock}s).
+     */
+    public static boolean interactDoorBlock(ServerWorld world, ServerPlayerEntity bot, BlockPos lowerDoorPos) {
+        if (world == null || bot == null || lowerDoorPos == null || !world.isChunkLoaded(lowerDoorPos)) return false;
+        BlockPos target = null;
+        if (bot.getEyePos().squaredDistanceTo(lowerDoorPos.toCenterPos()) <= 3.8 * 3.8
+                && hasClearBlockSight(world, bot, lowerDoorPos)) {
+            target = lowerDoorPos;
+        } else {
+            BlockPos upper = lowerDoorPos.up();
+            if (bot.getEyePos().squaredDistanceTo(upper.toCenterPos()) <= 3.8 * 3.8
+                    && hasClearBlockSight(world, bot, upper)) {
+                target = upper;
+            }
+        }
+        if (target == null) return false;
+        BlockHitResult hit = new BlockHitResult(target.toCenterPos(), Direction.UP, target, false);
+        var res = bot.interactionManager.interactBlock(bot, world, bot.getMainHandStack(), Hand.MAIN_HAND, hit);
+        if (res.isAccepted()) {
+            bot.swingHand(Hand.MAIN_HAND, true);
+            return true;
+        }
+        return false;
     }
 }

@@ -266,32 +266,82 @@ public final class LobbyNavigator {
         return null;
     }
 
+    /** True if {@code pos} is a door cell or immediately adjacent (within 1 block XZ) to a door cell. */
+    public boolean isNearDoor(BlockPos pos) {
+        if (pos == null) return false;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                int x = pos.getX() + dx;
+                int y = pos.getY();
+                int z = pos.getZ() + dz;
+                if (contains(x, y, z) && (flags[index(x, y, z)] & F_DOOR) != 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Pick a spread-out walkable floor spot inside {@code readyArea} so bots board cleanly without clumping. */
     public BlockPos pickReadyStandSpot(ServerWorld world, Box readyArea, Random random) {
-        List<BlockPos> candidates = new ArrayList<>();
-        int x0 = (int) Math.floor(readyArea.minX + 0.6);
-        int x1 = (int) Math.floor(readyArea.maxX - 0.6);
+        return pickReadyStandSpot(world, readyArea, random, List.of());
+    }
+
+    /**
+     * Pick a spread-out walkable interior spot strictly inside {@code readyArea}, avoiding doorway
+     * thresholds (so bots walk all the way inside the train instead of blocking train doors) and
+     * spreading away from {@code takenSpots} already claimed by other bots.
+     */
+    public BlockPos pickReadyStandSpot(ServerWorld world, Box readyArea, Random random,
+                                       List<net.minecraft.util.math.Vec3d> takenSpots) {
+        List<BlockPos> interiorClear = new ArrayList<>();
+        List<BlockPos> fallbackClear = new ArrayList<>();
+        int x0 = (int) Math.floor(readyArea.minX + 0.8);
+        int x1 = (int) Math.floor(readyArea.maxX - 0.8);
         int y0 = (int) Math.floor(readyArea.minY);
         int y1 = (int) Math.floor(readyArea.maxY - 1.0);
-        int z0 = (int) Math.floor(readyArea.minZ + 0.6);
-        int z1 = (int) Math.floor(readyArea.maxZ - 0.6);
+        int z0 = (int) Math.floor(readyArea.minZ + 0.8);
+        int z1 = (int) Math.floor(readyArea.maxZ - 0.8);
         for (int x = x0; x <= x1; x++) {
             for (int y = y0; y <= y1; y++) {
                 for (int z = z0; z <= z1; z++) {
                     if (!isWalkable(x, y, z)) continue;
                     if ((flags[index(x, y, z)] & F_DOOR) != 0) continue;
                     BlockPos p = new BlockPos(x, y, z);
-                    if (TrainNavGrid.isCellCenterClear(world, p)) {
-                        candidates.add(p);
+                    if (!TrainNavGrid.isCellCenterClear(world, p)) continue;
+                    fallbackClear.add(p);
+                    if (!isNearDoor(p)) {
+                        interiorClear.add(p);
                     }
                 }
             }
         }
-        if (candidates.isEmpty()) {
+        List<BlockPos> pool = interiorClear.isEmpty() ? fallbackClear : interiorClear;
+        if (pool.isEmpty()) {
             BlockPos center = BlockPos.ofFloored(readyArea.getCenter().x, readyArea.minY + 1.0, readyArea.getCenter().z);
             return nearestWalkable(center, 4);
         }
-        return candidates.get(random.nextInt(candidates.size()));
+        if (takenSpots != null && !takenSpots.isEmpty() && pool.size() > 1) {
+            List<BlockPos> uncrowded = new ArrayList<>();
+            for (BlockPos p : pool) {
+                double cx = p.getX() + 0.5;
+                double cz = p.getZ() + 0.5;
+                boolean tooClose = false;
+                for (var t : takenSpots) {
+                    double dx = t.x - cx;
+                    double dz = t.z - cz;
+                    if (dx * dx + dz * dz < 1.8 * 1.8) {
+                        tooClose = true;
+                        break;
+                    }
+                }
+                if (!tooClose) uncrowded.add(p);
+            }
+            if (!uncrowded.isEmpty()) {
+                pool = uncrowded;
+            }
+        }
+        return pool.get(random.nextInt(pool.size()));
     }
 
     /**
@@ -468,7 +518,12 @@ public final class LobbyNavigator {
             int dz2 = next.getZ() - cur.getZ();
             boolean isDoor = contains(cur.getX(), cur.getY(), cur.getZ())
                     && (flags[index(cur.getX(), cur.getY(), cur.getZ())] & F_DOOR) != 0;
-            if (isDoor || dx1 != dx2 || dy1 != dy2 || dz1 != dz2 || sinceLast >= 4) {
+            boolean nextIsDoor = contains(next.getX(), next.getY(), next.getZ())
+                    && (flags[index(next.getX(), next.getY(), next.getZ())] & F_DOOR) != 0;
+            boolean prevIsDoor = contains(prev.getX(), prev.getY(), prev.getZ())
+                    && (flags[index(prev.getX(), prev.getY(), prev.getZ())] & F_DOOR) != 0;
+            // Keep door cells AND the immediate approach/exit cells so bots line up perpendicular to TrainDoorBlocks
+            if (isDoor || nextIsDoor || prevIsDoor || dx1 != dx2 || dy1 != dy2 || dz1 != dz2 || sinceLast >= 4) {
                 out.add(cur);
                 sinceLast = 0;
             } else {

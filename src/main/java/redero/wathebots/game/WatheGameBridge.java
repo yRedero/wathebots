@@ -34,8 +34,13 @@ public final class WatheGameBridge {
         // --- doors: in "event" mode bots may open locked cabin doors; NEVER bypass WATHE's crowbar lock on TrainDoorBlock OR killer lockpick jams ---
         AllowPlayerOpenLockedDoor.EVENT.register(player -> {
             if (!BotRegistry.isBot(player)) return false;
-            if ("keys".equalsIgnoreCase(redero.wathebots.config.BotConfig.get().doorMode)) return false;
             World world = player.getWorld();
+            boolean gameRunning = GameWorldComponent.KEY.get(world).isRunning();
+            // In the pre-game lobby, bots are always allowed to open boarding TrainDoorBlocks by hand
+            if (!gameRunning) {
+                return true;
+            }
+            if ("keys".equalsIgnoreCase(redero.wathebots.config.BotConfig.get().doorMode)) return false;
             boolean trainMoving = dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0;
             net.minecraft.util.math.Vec3d eye = player.getEyePos();
             net.minecraft.util.math.Vec3d end = eye.add(

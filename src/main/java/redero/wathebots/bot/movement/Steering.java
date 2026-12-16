@@ -324,7 +324,26 @@ public class Steering {
     }
 
     private boolean reachedWaypoint(int i) {
-        Vec3d wp = waypoints.get(i).toCenterPos();
+        BlockPos wpPos = waypoints.get(i);
+        ServerWorld world = bot.getServerWorld();
+        if (world.isChunkLoaded(wpPos)) {
+            BlockState st = world.getBlockState(wpPos);
+            // Never advance past a closed door waypoint before opening and stepping through it!
+            if (st.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock) {
+                if (!st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+                    return false;
+                }
+                Vec3d wp = wpPos.toCenterPos();
+                double wdx = wp.x - bot.getX();
+                double wdz = wp.z - bot.getZ();
+                return wdx * wdx + wdz * wdz <= 0.48 * 0.48;
+            }
+            if (st.getBlock() instanceof net.minecraft.block.DoorBlock
+                    && !st.get(net.minecraft.block.DoorBlock.OPEN)) {
+                return false;
+            }
+        }
+        Vec3d wp = wpPos.toCenterPos();
         double wdx = wp.x - bot.getX();
         double wdz = wp.z - bot.getZ();
         return wdx * wdx + wdz * wdz <= WAYPOINT_REACH_SQ;
@@ -445,32 +464,67 @@ public class Steering {
             return true;
         }
 
-        // Open closed doors right in front of the bot (never bare-hand open exterior roof-ledge doors!)
+        // Open closed doors right in front of the bot (or directly on our active path waypoint).
+        // Exterior TrainDoorBlocks are locked while the train is moving (crowbar-only),
+        // but open freely by hand when stationary in the lobby (speed == 0).
         if (doorCooldownTicks == 0 && !suppressDoorAutoOpen) {
+            ServerWorld doorWorld = bot.getServerWorld();
+            boolean trainMoving = dev.doctor4t.wathe.cca.GameWorldComponent.KEY.get(doorWorld).isRunning()
+                    && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(doorWorld).getSpeed() > 0;
             Optional<BlockPos> door = NavTargets.findClosedDoorAhead(bot);
+            // Also check active/next path waypoint so bots turning from a platform into a train door open it immediately
+            if (door.isEmpty() && followingPath && waypoints != null) {
+                int maxCheck = Math.min(waypoints.size() - 1, wpIndex + 1);
+                for (int wi = wpIndex; wi <= maxCheck; wi++) {
+                    BlockPos wp = waypoints.get(wi);
+                    if (!doorWorld.isChunkLoaded(wp)) continue;
+                    if (bot.getEyePos().squaredDistanceTo(wp.toCenterPos()) > 3.4 * 3.4) continue;
+                    BlockState wSt = doorWorld.getBlockState(wp);
+                    if (wSt.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock) {
+                        BlockPos lower = NavTargets.lowerSmallDoorPos(doorWorld, wp);
+                        BlockState lSt = doorWorld.getBlockState(lower);
+                        if (lSt.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
+                                && !lSt.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+                            door = Optional.of(lower);
+                            break;
+                        }
+                    } else if (wSt.getBlock() instanceof net.minecraft.block.DoorBlock) {
+                        BlockPos lower = NavTargets.lowerVanillaDoorPos(doorWorld, wp);
+                        BlockState lSt = doorWorld.getBlockState(lower);
+                        if (lSt.getBlock() instanceof net.minecraft.block.DoorBlock
+                                && !lSt.get(net.minecraft.block.DoorBlock.OPEN)) {
+                            door = Optional.of(lower);
+                            break;
+                        }
+                    }
+                }
+            }
             if (door.isPresent()) {
                 BlockPos d = door.get();
                 var navGrid = redero.wathebots.nav.NavGridManager.get();
-                BlockState dState = bot.getServerWorld().getBlockState(d);
-                boolean lockedTrainDoor = dState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
-                        && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(bot.getServerWorld()).getSpeed() > 0;
-                if (lockedTrainDoor
-                        || (navGrid != null && (navGrid.isExteriorRoofDoor(d) || navGrid.isTrainDoor(d)))) {
+                BlockState dState = doorWorld.getBlockState(d);
+                boolean isTrainDoor = dState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock;
+                // Only block TrainDoorBlock / exterior roof doors when the train is moving (in-game)
+                if (trainMoving && (isTrainDoor
+                        || (navGrid != null && (navGrid.isExteriorRoofDoor(d) || navGrid.isTrainDoor(d))))) {
                     door = Optional.empty();
                 }
             }
             if (door.isPresent()) {
                 BlockPos d = door.get();
-                if (NavTargets.isJammedDoor(bot.getServerWorld(), d)) {
+                BlockState targetDoorState = doorWorld.getBlockState(d);
+                boolean isStationaryTrainDoor = !trainMoving
+                        && targetDoorState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock;
+                if (NavTargets.isJammedDoor(doorWorld, d)) {
                     doorCooldownTicks = DOOR_COOLDOWN_TICKS;
                     backoffTicks = BACKOFF_DURATION_TICKS;
                     backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
                     actionPack.setSprinting(false);
                     return false;
                 }
-                if ("keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {
+                if (!isStationaryTrainDoor && "keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {
                     // Fallback: if trapped inside another player's cabin, press the custom door-side exit button
-                    Optional<BlockPos> exitBtn = NavTargets.findDoorExitButton(bot.getServerWorld(), d);
+                    Optional<BlockPos> exitBtn = NavTargets.findDoorExitButton(doorWorld, d);
                     if (exitBtn.isPresent()) {
                         BlockPos btn = exitBtn.get();
                         setDesiredLookAt(btn.toCenterPos());
@@ -485,9 +539,7 @@ public class Steering {
                     actionPack.setSprinting(false);
                     return false;
                 }
-                ServerWorld doorWorld = bot.getServerWorld();
-                BlockState targetDoorState = doorWorld.getBlockState(d);
-                setDesiredLookAt(new Vec3d(d.getX() + 0.5, d.getY() + 0.8, d.getZ() + 0.5));
+                setDesiredLookAt(new Vec3d(d.getX() + 0.5, d.getY() + 0.9, d.getZ() + 0.5));
                 applySmoothLook(ALERT_TURN_SPEED);
                 if (targetDoorState.getBlock() instanceof net.minecraft.block.DoorBlock) {
                     // Use exact BlockPos interaction on vanilla doors so we never accidentally slam an open double-door partner shut!
@@ -505,6 +557,16 @@ public class Steering {
                             NavTargets.interactBlock(bot, partner);
                         }
                     });
+                    doorCooldownTicks = 12;
+                } else if (isStationaryTrainDoor) {
+                    // Stationary lobby TrainDoorBlock: use exact BlockPos interaction (supports lower/upper LOS
+                    // from a slightly lower platform and never accidentally closes an already-open train door!)
+                    BlockPos lower = NavTargets.lowerSmallDoorPos(doorWorld, d);
+                    BlockState lowerSt = doorWorld.getBlockState(lower);
+                    if (lowerSt.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                            && !lowerSt.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+                        NavTargets.interactDoorBlock(doorWorld, bot, lower);
+                    }
                     doorCooldownTicks = 12;
                 } else if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
                     actionPack.start(ActionType.USE, Action.once());
@@ -583,6 +645,7 @@ public class Steering {
         } else if (wpState != null && wpState.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
                 && bot.squaredDistanceTo(activeWp.toCenterPos()) <= 2.4 * 2.4) {
             passingDoor = true;
+            doorGoal = new Vec3d(activeWp.getX() + 0.5, goal.y, activeWp.getZ() + 0.5);
         }
 
         // Compute desired direction vector + local separation from nearby players (softened in doorways so bots don't get shoved into frames)

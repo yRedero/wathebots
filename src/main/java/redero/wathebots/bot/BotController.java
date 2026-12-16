@@ -85,6 +85,9 @@ public class BotController {
     private int lobbyRepathTicks;
     private Vec3d lobbyProgressAnchor;
     private int lobbyStuckRetries;
+    private boolean lobbySettled;
+    private int lobbySettleTicks;
+    private BlockPos lobbySeatTarget;
 
     // Long-term activity goal state
     private ActivityGoal activityGoal = ActivityGoal.VISIT_CAR;
@@ -193,6 +196,10 @@ public class BotController {
         this.steering.setGaitAmplitude(gaitAmp);
         this.steering.setOnHallwayYield(this::onHallwayYield);
         this.steering.setOnRequestRepath(() -> {
+            if (phase == BotPhase.LOBBY) {
+                lobbyRepathTicks = 40;
+                return;
+            }
             Vec3d t = steering.target();
             if (t != null) moveTo(t, false);
         });
@@ -214,9 +221,18 @@ public class BotController {
     }
 
     /** called from WatheGameBridge on ON_FINISH_INITIALIZE — roles are assigned by now */
+    /** Current chosen interior boarding spot in the lobby (used to spread bots out across the train). */
+    public Vec3d lobbyTargetPos() {
+        return reboardTarget;
+    }
+
     public void onFinishInitialize(GameWorldComponent game) {
         this.role = game.getRole(bot);
         this.phase = BotPhase.IN_GAME;
+        this.lobbySettled = false;
+        this.lobbySettleTicks = 0;
+        this.lobbySeatTarget = null;
+        this.reboardTarget = null;
         this.memory.reset();
         if (bot.hasVehicle()) bot.stopRiding();
         this.seated = false;
@@ -322,6 +338,9 @@ public class BotController {
         this.lobbyRepathTicks = 0;
         this.lobbyProgressAnchor = null;
         this.lobbyStuckRetries = 0;
+        this.lobbySettled = false;
+        this.lobbySettleTicks = 0;
+        this.lobbySeatTarget = null;
         this.activityGoal = ActivityGoal.VISIT_CAR;
         this.targetSeat = null;
         this.targetTaskPos = null;
@@ -375,81 +394,151 @@ public class BotController {
 
     private void tickLobby() {
         // After a round ends (or on initial spawn), WATHE places players outside readyArea.
-        // Use LobbyNavigator multi-step A* (respecting no-jump stair/door geometry) to walk aboard cleanly.
+        // Pathfind cleanly out of the lobby, open stationary TrainDoorBlocks by hand, walk THROUGH
+        // the train doors, and settle into a spread-out spot (or seat) well inside the train.
         if (BotConfig.get().autoReboardLobby) {
             try {
                 ServerWorld world = bot.getServerWorld();
                 Box ready = MapVariablesWorldComponent.KEY.get(world).getReadyArea();
-                if (ready != null && (ready.maxX - ready.minX) > 2 && !ready.contains(bot.getPos())) {
-                    boolean needPlan = (reboardTarget == null || !ready.contains(reboardTarget));
-                    reboardTicks++;
-                    lobbyRepathTicks++;
-
-                    // Detect stall along lobby route every 40 ticks and recalculate a fresh multi-step path
-                    if (lobbyProgressAnchor == null) {
-                        lobbyProgressAnchor = bot.getPos();
-                    } else if (lobbyRepathTicks >= 40) {
-                        double movedSq = bot.getPos().squaredDistanceTo(lobbyProgressAnchor);
-                        lobbyProgressAnchor = bot.getPos();
-                        lobbyRepathTicks = 0;
-                        if (movedSq < 0.75 * 0.75 || !steering.hasWaypoints()) {
-                            needPlan = true;
-                            lobbyStuckRetries++;
-                        }
+                if (ready != null && (ready.maxX - ready.minX) > 2) {
+                    boolean insideTrain = ready.contains(bot.getPos());
+                    if (!insideTrain) {
+                        lobbySettled = false;
+                        lobbySettleTicks = 0;
+                        lobbySeatTarget = null;
+                        if (bot.hasVehicle()) bot.stopRiding();
                     }
 
-                    if (needPlan) {
-                        var lobbyNav = redero.wathebots.nav.LobbyNavigator.getOrBuild(world, bot.getBlockPos(), ready);
-                        // Keep the existing boarding target on first stall so bots queuing at double doors don't oscillate
-                        BlockPos goalCell;
-                        if (reboardTarget != null && ready.contains(reboardTarget) && lobbyStuckRetries < 2) {
-                            goalCell = BlockPos.ofFloored(reboardTarget);
+                    // Keep navigating while outside the train OR while walking past the doorway to our interior spot
+                    if (!insideTrain || !lobbySettled) {
+                        boolean needPlan = (reboardTarget == null || !ready.contains(reboardTarget));
+                        if (!insideTrain) {
+                            reboardTicks++;
                         } else {
-                            goalCell = lobbyNav != null
-                                    ? lobbyNav.pickReadyStandSpot(world, ready, random)
-                                    : null;
+                            lobbySettleTicks++;
                         }
-                        if (goalCell != null) {
-                            reboardTarget = new Vec3d(goalCell.getX() + 0.5, goalCell.getY(), goalCell.getZ() + 0.5);
-                            var path = lobbyNav != null
-                                    ? lobbyNav.computePath(world, bot.getBlockPos(), goalCell)
-                                    : List.<BlockPos>of();
-                            // Walk smoothly through stairs/doors without sprint-bouncing into corners
-                            steering.setTarget(reboardTarget, false);
-                            if (!path.isEmpty()) {
-                                steering.setWaypoints(path);
+                        lobbyRepathTicks++;
+
+                        // Once inside the train, check if we reached our chosen interior spot away from the doors
+                        if (insideTrain && reboardTarget != null) {
+                            double dx = reboardTarget.x - bot.getX();
+                            double dz = reboardTarget.z - bot.getZ();
+                            var navCheck = redero.wathebots.nav.LobbyNavigator.getOrBuild(world, bot.getBlockPos(), ready);
+                            boolean blockingDoor = navCheck != null && navCheck.isNearDoor(bot.getBlockPos());
+                            if ((dx * dx + dz * dz <= 1.25 * 1.25 && !blockingDoor)
+                                    || (lobbySettleTicks >= 140 && !blockingDoor)
+                                    || lobbySettleTicks >= 220) {
+                                lobbySettled = true;
+                                reboardTicks = 0;
+                                lobbyRepathTicks = 0;
+                                lobbyStuckRetries = 0;
+                                lobbyProgressAnchor = null;
+                                steering.stop();
+                                // Optionally pick a free seat strictly inside the train so bots relax while waiting
+                                if (random.nextFloat() < 0.55f) {
+                                    NavTargets.findNearbySeat(world, bot, 5, random, null, personality.socialness)
+                                            .filter(seat -> ready.contains(seat.toCenterPos()))
+                                            .ifPresent(seat -> {
+                                                lobbySeatTarget = seat;
+                                                steering.setTarget(seat.toCenterPos(), false);
+                                            });
+                                }
+                                return;
                             }
-                        } else {
-                            double x = ready.getCenter().x + (random.nextDouble() - 0.5) * 6.0;
-                            double z = ready.getCenter().z + (random.nextDouble() - 0.5) * Math.max(1.0, (ready.maxZ - ready.minZ) - 2.0);
-                            reboardTarget = new Vec3d(x, ready.minY + 1.0, z);
-                            steering.setTarget(reboardTarget, false);
                         }
-                    }
 
-                    // Last-resort safety fallback only after 30s or repeated unreachable barriers
-                    if (reboardTicks > 20 * 30 || lobbyStuckRetries >= 5) {
-                        if (reboardTarget != null) {
-                            bot.teleport(world, reboardTarget.x, reboardTarget.y, reboardTarget.z,
-                                    bot.getYaw(), bot.getPitch());
+                        // Detect stall along lobby route every 40 ticks and recalculate a fresh multi-step path
+                        if (lobbyProgressAnchor == null) {
+                            lobbyProgressAnchor = bot.getPos();
+                        } else if (lobbyRepathTicks >= 40) {
+                            double movedSq = bot.getPos().squaredDistanceTo(lobbyProgressAnchor);
+                            lobbyProgressAnchor = bot.getPos();
+                            lobbyRepathTicks = 0;
+                            if (movedSq < 0.70 * 0.70 || (!steering.hasWaypoints() && !insideTrain)) {
+                                needPlan = true;
+                                lobbyStuckRetries++;
+                            }
                         }
-                        steering.stop();
-                        reboardTicks = 0;
-                        lobbyRepathTicks = 0;
-                        lobbyStuckRetries = 0;
-                        lobbyProgressAnchor = null;
+
+                        if (needPlan) {
+                            var lobbyNav = redero.wathebots.nav.LobbyNavigator.getOrBuild(world, bot.getBlockPos(), ready);
+                            // Collect other bots' boarding targets so everyone spreads out inside the train
+                            List<Vec3d> takenSpots = new ArrayList<>();
+                            BotRegistry reg = BotRegistry.get();
+                            if (reg != null) {
+                                for (BotController other : reg.all()) {
+                                    if (other != this && other.lobbyTargetPos() != null) {
+                                        takenSpots.add(other.lobbyTargetPos());
+                                    } else if (other != this && ready.contains(other.bot.getPos())) {
+                                        takenSpots.add(other.bot.getPos());
+                                    }
+                                }
+                            }
+                            // Keep the existing boarding target on first stall so bots queuing at doors don't oscillate
+                            BlockPos goalCell;
+                            if (reboardTarget != null && ready.contains(reboardTarget) && lobbyStuckRetries < 2) {
+                                goalCell = BlockPos.ofFloored(reboardTarget);
+                            } else {
+                                goalCell = lobbyNav != null
+                                        ? lobbyNav.pickReadyStandSpot(world, ready, random, takenSpots)
+                                        : null;
+                            }
+                            if (goalCell != null) {
+                                reboardTarget = new Vec3d(goalCell.getX() + 0.5, goalCell.getY(), goalCell.getZ() + 0.5);
+                                var path = lobbyNav != null
+                                        ? lobbyNav.computePath(world, bot.getBlockPos(), goalCell)
+                                        : List.<BlockPos>of();
+                                // Walk smoothly through double doors, platform steps, and stationary TrainDoorBlocks
+                                steering.setTarget(reboardTarget, false);
+                                if (!path.isEmpty()) {
+                                    steering.setWaypoints(path);
+                                }
+                            } else {
+                                double x = ready.getCenter().x + (random.nextDouble() - 0.5) * 6.0;
+                                double z = ready.getCenter().z + (random.nextDouble() - 0.5) * Math.max(1.0, (ready.maxZ - ready.minZ) - 2.0);
+                                reboardTarget = new Vec3d(x, ready.minY + 1.0, z);
+                                steering.setTarget(reboardTarget, false);
+                            }
+                        }
+
+                        // Last-resort safety fallback ONLY when genuinely unable to board from outside after 45s / 8 retries
+                        if (!insideTrain && (reboardTicks > 20 * 45 || lobbyStuckRetries >= 8)) {
+                            if (reboardTarget != null) {
+                                bot.teleport(world, reboardTarget.x, reboardTarget.y, reboardTarget.z,
+                                        bot.getYaw(), bot.getPitch());
+                            }
+                            steering.stop();
+                            lobbySettled = true;
+                            reboardTicks = 0;
+                            lobbyRepathTicks = 0;
+                            lobbyStuckRetries = 0;
+                            lobbyProgressAnchor = null;
+                            return;
+                        }
+                        steering.tick();
                         return;
                     }
-                    steering.tick();
-                    return;
-                }
-                if (reboardTicks > 0 || reboardTarget != null) {
-                    reboardTicks = 0;
-                    reboardTarget = null;
-                    lobbyRepathTicks = 0;
-                    lobbyStuckRetries = 0;
-                    lobbyProgressAnchor = null;
-                    steering.stop();
+
+                    // Settled inside the train: walk to optional seat inside readyArea and sit down
+                    if (lobbySeatTarget != null && !bot.hasVehicle()) {
+                        if (!ready.contains(lobbySeatTarget.toCenterPos())) {
+                            lobbySeatTarget = null;
+                            steering.stop();
+                        } else if (bot.getPos().squaredDistanceTo(lobbySeatTarget.toCenterPos()) <= 1.55 * 1.55) {
+                            NavTargets.sitOn(bot, lobbySeatTarget);
+                            lobbySeatTarget = null;
+                            steering.stop();
+                        } else {
+                            lobbySettleTicks++;
+                            if (lobbySettleTicks > 280) {
+                                lobbySeatTarget = null;
+                                steering.stop();
+                            } else {
+                                steering.tick();
+                                return;
+                            }
+                        }
+                    }
                 }
             } catch (Exception ignored) {}
         }
@@ -1483,6 +1572,13 @@ public class BotController {
 
     /** Abandon an unreachable/pinched target, blacklist it for 30s, and pick a fresh reachable anchor. */
     private void onStuckGiveUp() {
+        if (phase == BotPhase.LOBBY) {
+            steering.stop();
+            lobbySeatTarget = null;
+            lobbyRepathTicks = 40;
+            lobbyStuckRetries++;
+            return;
+        }
         long now = bot.getServerWorld().getTime();
         BlockPos failed = navGoal != null
                 ? navGoal
