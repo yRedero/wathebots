@@ -269,14 +269,64 @@ public final class SpeechPayloads {
         }
     }
 
+    /** S2C snapshot of server-side {@code BotConfig} plus whether this player can edit it (OP level >= 2). */
+    public record ServerConfigSyncPayload(String configJson, boolean canEdit) implements CustomPayload {
+        public static final Id<ServerConfigSyncPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "server_config_sync"));
+
+        public static final PacketCodec<RegistryByteBuf, ServerConfigSyncPayload> CODEC =
+                PacketCodec.tuple(
+                        PacketCodecs.STRING, ServerConfigSyncPayload::configJson,
+                        PacketCodecs.BOOL, ServerConfigSyncPayload::canEdit,
+                        ServerConfigSyncPayload::new);
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
+    /** C2S request from an OP client to save & apply updated server-side {@code BotConfig} values. */
+    public record ServerConfigUpdatePayload(String configJson) implements CustomPayload {
+        public static final Id<ServerConfigUpdatePayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "server_config_update"));
+
+        public static final PacketCodec<RegistryByteBuf, ServerConfigUpdatePayload> CODEC =
+                PacketCodec.tuple(
+                        PacketCodecs.STRING, ServerConfigUpdatePayload::configJson,
+                        ServerConfigUpdatePayload::new);
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
+    /** S2C trigger for {@code /wathebots config} to open the in-game Cloth Config screen. */
+    public record OpenConfigPayload() implements CustomPayload {
+        public static final Id<OpenConfigPayload> ID =
+                new Id<>(Identifier.of(WatheBots.MOD_ID, "open_config"));
+
+        public static final PacketCodec<RegistryByteBuf, OpenConfigPayload> CODEC =
+                PacketCodec.unit(new OpenConfigPayload());
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
     public static void init() {
         PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
         PayloadTypeRegistry.playS2C().register(SpeechRosterPayload.ID, SpeechRosterPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(HudTestPayload.ID, HudTestPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(ServerConfigSyncPayload.ID, ServerConfigSyncPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(OpenConfigPayload.ID, OpenConfigPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(SpeechResultPayload.ID, SpeechResultPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(PlayerSpeechPayload.ID, PlayerSpeechPayload.CODEC);
+        PayloadTypeRegistry.playC2S().register(ServerConfigUpdatePayload.ID, ServerConfigUpdatePayload.CODEC);
 
         ServerPlayNetworking.registerGlobalReceiver(SpeechCapabilityPayload.ID, (payload, ctx) -> {
             UUID id = ctx.player().getUuid();
@@ -302,9 +352,30 @@ public final class SpeechPayloads {
                     ctx.player(), payload.transcript(), payload.isWhisper(), payload.confidence());
         });
 
-        // P5b F.4: hand every joining client the roster for Whisper initial_prompt biasing.
-        net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> pushRoster(handler.getPlayer()));
+        ServerPlayNetworking.registerGlobalReceiver(ServerConfigUpdatePayload.ID, (payload, ctx) -> {
+            ServerPlayerEntity sender = ctx.player();
+            if (!sender.hasPermissionLevel(2)) {
+                LOGGER.warn("[wathebots] ignoring server config update from non-op {}", sender.getName().getString());
+                sendServerConfig(sender);
+                return;
+            }
+            redero.wathebots.config.BotConfig parsed = redero.wathebots.config.BotConfig.fromJson(payload.configJson());
+            if (parsed == null) {
+                LOGGER.warn("[wathebots] ignoring malformed server config update from {}", sender.getName().getString());
+                sendServerConfig(sender);
+                return;
+            }
+            redero.wathebots.config.BotConfig.applyFrom(parsed);
+            redero.wathebots.config.BotConfig.save();
+            redero.wathebots.config.BotConfig.applyRuntimeEffects(ctx.server());
+            LOGGER.info("[wathebots] server config updated via in-game UI by {}", sender.getName().getString());
+        });
+
+        // P5b F.4 + P5d: hand every joining client the Whisper roster and synced server config.
+        net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            pushRoster(handler.getPlayer());
+            sendServerConfig(handler.getPlayer());
+        });
     }
 
     /** Build the roster CSV (living, non-spectating players — bots and humans alike). */
@@ -387,6 +458,32 @@ public final class SpeechPayloads {
             if (sendHudTest(p)) sent++;
         }
         return sent;
+    }
+
+    public static boolean sendServerConfig(ServerPlayerEntity target) {
+        if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, ServerConfigSyncPayload.ID)) {
+            return false;
+        }
+        ServerPlayNetworking.send(target, new ServerConfigSyncPayload(
+                redero.wathebots.config.BotConfig.toJson(),
+                target.hasPermissionLevel(2)));
+        return true;
+    }
+
+    public static void broadcastServerConfig(MinecraftServer server) {
+        if (server == null) return;
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            sendServerConfig(p);
+        }
+    }
+
+    public static boolean sendOpenConfig(ServerPlayerEntity target) {
+        if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, OpenConfigPayload.ID)) {
+            return false;
+        }
+        sendServerConfig(target);
+        ServerPlayNetworking.send(target, new OpenConfigPayload());
+        return true;
     }
 
     public static void clearPlayer(UUID playerId) {

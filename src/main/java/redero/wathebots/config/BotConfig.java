@@ -8,6 +8,9 @@ import org.slf4j.Logger;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import carpet.CarpetSettings;
+import net.minecraft.server.MinecraftServer;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +22,7 @@ import static redero.wathebots.WatheBots.LOGGER;
  */
 public class BotConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson COMPACT_GSON = new Gson();
     private static BotConfig instance;
 
     // --- spawning ---
@@ -121,11 +125,14 @@ public class BotConfig {
         } else {
             config = new BotConfig();
         }
+        sanitize(config);
         instance = config;
         save();
     }
 
     public static void save() {
+        if (instance == null) instance = new BotConfig();
+        sanitize(instance);
         Path path = FabricLoader.getInstance().getConfigDir().resolve("wathebots.json");
         try {
             Files.writeString(path, GSON.toJson(instance));
@@ -133,5 +140,126 @@ public class BotConfig {
         } catch (IOException e) {
             LOGGER.warn("[wathebots] could not write config to {}", path, e);
         }
+    }
+
+    /** Serializes the active config to JSON for client/server config sync. */
+    public static String toJson() {
+        return toJson(get());
+    }
+
+    /** Serializes a specific BotConfig snapshot to compact JSON. */
+    public static String toJson(BotConfig cfg) {
+        return COMPACT_GSON.toJson(cfg != null ? cfg : new BotConfig());
+    }
+
+    /** Deserializes a BotConfig snapshot from JSON, returning null on invalid input. */
+    public static BotConfig fromJson(String json) {
+        if (json == null || json.isBlank()) return null;
+        try {
+            BotConfig parsed = GSON.fromJson(json, BotConfig.class);
+            if (parsed == null) return null;
+            sanitize(parsed);
+            return parsed;
+        } catch (Exception e) {
+            LOGGER.warn("[wathebots] failed parsing BotConfig JSON", e);
+            return null;
+        }
+    }
+
+    /** Returns an independent deep copy suitable for editing in the Cloth Config screen. */
+    public BotConfig copy() {
+        BotConfig copy = fromJson(toJson(this));
+        return copy != null ? copy : new BotConfig();
+    }
+
+    /** Applies sanitized fields from {@code incoming} into the live singleton instance. */
+    public static void applyFrom(BotConfig incoming) {
+        if (incoming == null) return;
+        sanitize(incoming);
+        BotConfig target = get();
+        target.botNames = new ArrayList<>(incoming.botNames);
+        target.realAccountNames = new ArrayList<>(incoming.realAccountNames);
+        target.defaultFillCount = incoming.defaultFillCount;
+        target.spawnScatter = incoming.spawnScatter;
+        target.listFakePlayers = incoming.listFakePlayers;
+        target.doorMode = incoming.doorMode;
+        target.brainTickInterval = incoming.brainTickInterval;
+        target.enableChatReports = incoming.enableChatReports;
+        target.debugClues = incoming.debugClues;
+        target.autoReboardLobby = incoming.autoReboardLobby;
+        target.speechLanguage = incoming.speechLanguage;
+        target.speechLlmTimeoutTicks = incoming.speechLlmTimeoutTicks;
+        target.speechMaxConcurrentJobs = incoming.speechMaxConcurrentJobs;
+        target.speechRequireLlm = incoming.speechRequireLlm;
+        target.speechMaxUtterancesPerWindow = incoming.speechMaxUtterancesPerWindow;
+        target.speechWindowTicks = incoming.speechWindowTicks;
+        target.speechRoundStartSilenceTicks = incoming.speechRoundStartSilenceTicks;
+        target.speechLlmForAmbient = incoming.speechLlmForAmbient;
+        target.speechHearRange = incoming.speechHearRange;
+        target.speechNameFuzziness = incoming.speechNameFuzziness;
+        target.speechNameAliases = incoming.speechNameAliases != null
+                ? new HashMap<>(incoming.speechNameAliases)
+                : new HashMap<>();
+        target.speechEnableChatInput = incoming.speechEnableChatInput;
+        target.speechLeakGuard = incoming.speechLeakGuard;
+        target.speechLeakGuardHardcore = incoming.speechLeakGuardHardcore;
+        target.speechSessionIdleTicks = incoming.speechSessionIdleTicks;
+        target.speechMaxTurns = incoming.speechMaxTurns;
+    }
+
+    /** Applies live runtime side effects (Carpet listing rule + Whisper roster/language broadcast). */
+    public static void applyRuntimeEffects(MinecraftServer server) {
+        BotConfig cfg = get();
+        CarpetSettings.allowListingFakePlayers = cfg.listFakePlayers;
+        if (server != null) {
+            redero.wathebots.net.SpeechPayloads.broadcastRoster(server);
+            redero.wathebots.net.SpeechPayloads.broadcastServerConfig(server);
+        }
+    }
+
+    /** Clamps numeric bounds and fills null/empty collections so invalid edits cannot break runtime loops. */
+    public static void sanitize(BotConfig cfg) {
+        BotConfig defaults = new BotConfig();
+        if (cfg.botNames == null || cfg.botNames.isEmpty()) {
+            cfg.botNames = new ArrayList<>(defaults.botNames);
+        } else {
+            List<String> clean = new ArrayList<>();
+            for (String s : cfg.botNames) {
+                if (s != null && !s.isBlank()) clean.add(s.trim());
+            }
+            cfg.botNames = clean.isEmpty() ? new ArrayList<>(defaults.botNames) : clean;
+        }
+        if (cfg.realAccountNames == null || cfg.realAccountNames.isEmpty()) {
+            cfg.realAccountNames = new ArrayList<>(defaults.realAccountNames);
+        } else {
+            List<String> clean = new ArrayList<>();
+            for (String s : cfg.realAccountNames) {
+                if (s != null && !s.isBlank()) clean.add(s.trim());
+            }
+            cfg.realAccountNames = clean.isEmpty() ? new ArrayList<>(defaults.realAccountNames) : clean;
+        }
+        cfg.defaultFillCount = Math.max(1, Math.min(64, cfg.defaultFillCount));
+        if (!Double.isFinite(cfg.spawnScatter)) cfg.spawnScatter = defaults.spawnScatter;
+        cfg.spawnScatter = Math.max(0.0, Math.min(16.0, cfg.spawnScatter));
+        if (cfg.doorMode == null || (!cfg.doorMode.equals("event") && !cfg.doorMode.equals("keys"))) {
+            cfg.doorMode = defaults.doorMode;
+        }
+        cfg.brainTickInterval = Math.max(1, Math.min(20, cfg.brainTickInterval));
+        if (cfg.speechLanguage == null || cfg.speechLanguage.isBlank()) {
+            cfg.speechLanguage = defaults.speechLanguage;
+        } else {
+            cfg.speechLanguage = cfg.speechLanguage.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        cfg.speechLlmTimeoutTicks = Math.max(20, Math.min(400, cfg.speechLlmTimeoutTicks));
+        cfg.speechMaxConcurrentJobs = Math.max(1, Math.min(16, cfg.speechMaxConcurrentJobs));
+        cfg.speechMaxUtterancesPerWindow = Math.max(1, Math.min(20, cfg.speechMaxUtterancesPerWindow));
+        cfg.speechWindowTicks = Math.max(20, Math.min(1200, cfg.speechWindowTicks));
+        cfg.speechRoundStartSilenceTicks = Math.max(0, Math.min(6000, cfg.speechRoundStartSilenceTicks));
+        if (!Double.isFinite(cfg.speechHearRange)) cfg.speechHearRange = defaults.speechHearRange;
+        cfg.speechHearRange = Math.max(6.0, Math.min(64.0, cfg.speechHearRange));
+        cfg.speechNameFuzziness = Math.max(0, Math.min(3, cfg.speechNameFuzziness));
+        if (cfg.speechNameAliases == null) cfg.speechNameAliases = new HashMap<>();
+        cfg.speechSessionIdleTicks = Math.max(200, Math.min(6000, cfg.speechSessionIdleTicks));
+        cfg.speechMaxTurns = Math.max(1, Math.min(24, cfg.speechMaxTurns));
     }
 }

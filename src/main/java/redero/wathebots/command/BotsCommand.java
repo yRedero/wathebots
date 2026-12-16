@@ -113,6 +113,7 @@ public final class BotsCommand {
                         .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
                                 .executes(BotsCommand::navDump)))
                 .then(literal("hudtest").executes(BotsCommand::hudTestCmd))
+                .then(literal("config").executes(BotsCommand::configCmd))
                 .then(literal("reload").executes(BotsCommand::reload));
     }
 
@@ -297,6 +298,7 @@ public final class BotsCommand {
         BotConfig cfg = BotConfig.get();
         cfg.debugClues = value != null ? value : !cfg.debugClues;
         BotConfig.save();
+        redero.wathebots.net.SpeechPayloads.broadcastServerConfig(context.getSource().getServer());
         context.getSource().sendFeedback(() -> Text.literal("debugClues = " + cfg.debugClues), false);
         return 1;
     }
@@ -423,9 +425,24 @@ public final class BotsCommand {
         return sent;
     }
 
+    private static int configCmd(CommandContext<ServerCommandSource> context) {
+        ServerPlayerEntity caller = context.getSource().getPlayer();
+        if (caller == null) {
+            context.getSource().sendError(Text.literal("Only a player can open the in-game config screen."));
+            return 0;
+        }
+        boolean ok = redero.wathebots.net.SpeechPayloads.sendOpenConfig(caller);
+        if (!ok) {
+            context.getSource().sendError(Text.literal("Client does not support the in-game config packet."));
+            return 0;
+        }
+        return 1;
+    }
+
     private static int reload(CommandContext<ServerCommandSource> context) {
         BotConfig.load();
-        context.getSource().sendFeedback(() -> Text.literal("Wathe Bots config reloaded."), false);
+        BotConfig.applyRuntimeEffects(context.getSource().getServer());
+        context.getSource().sendFeedback(() -> Text.literal("Wathe Bots config reloaded and synced."), false);
         return 1;
     }
 
