@@ -86,6 +86,7 @@ public final class WatheGameBridge {
     }
 
     private static void onGameStart(GameMode gameMode) {
+        AutoStartManager.reset();
         BotRegistry registry = BotRegistry.get();
         if (registry == null) return;
         LOGGER.info("[wathebots] game starting: {}", gameMode);

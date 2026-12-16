@@ -67,6 +67,10 @@ public class BotConfig {
     public boolean debugClues = false;
     /** automatically move bots back into readyArea after a round ends */
     public boolean autoReboardLobby = true;
+    /** auto-start the WATHE round once every online player (including bots) is aboard the train */
+    public boolean autoStartWhenAllReady = false;
+    /** countdown seconds after everyone boards before auto-starting (1..30) */
+    public int autoStartCountdownSeconds = 5;
 
     // --- P4b distributed speech ---
     /** Language passed to client LLM workers (e.g. "en", "de"). */
@@ -187,6 +191,8 @@ public class BotConfig {
         target.enableChatReports = incoming.enableChatReports;
         target.debugClues = incoming.debugClues;
         target.autoReboardLobby = incoming.autoReboardLobby;
+        target.autoStartWhenAllReady = incoming.autoStartWhenAllReady;
+        target.autoStartCountdownSeconds = incoming.autoStartCountdownSeconds;
         target.speechLanguage = incoming.speechLanguage;
         target.speechLlmTimeoutTicks = incoming.speechLlmTimeoutTicks;
         target.speechMaxConcurrentJobs = incoming.speechMaxConcurrentJobs;
@@ -245,6 +251,7 @@ public class BotConfig {
             cfg.doorMode = defaults.doorMode;
         }
         cfg.brainTickInterval = Math.max(1, Math.min(20, cfg.brainTickInterval));
+        cfg.autoStartCountdownSeconds = Math.max(1, Math.min(30, cfg.autoStartCountdownSeconds));
         if (cfg.speechLanguage == null || cfg.speechLanguage.isBlank()) {
             cfg.speechLanguage = defaults.speechLanguage;
         } else {

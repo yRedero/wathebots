@@ -33,11 +33,15 @@ public class WatheBots implements ModInitializer {
             }
         });
 
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> BotRegistry.stop());
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            redero.wathebots.game.AutoStartManager.reset();
+            BotRegistry.stop();
+        });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             BotRegistry registry = BotRegistry.get();
             if (registry != null) registry.tick();
+            redero.wathebots.game.AutoStartManager.tick(server);
         });
     }
 }

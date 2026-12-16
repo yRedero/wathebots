@@ -283,6 +283,10 @@ public class BotRegistry {
         return true;
     }
 
+    public int pendingSpawnCount() {
+        return pendingSpawns.size();
+    }
+
     public int removeAll() {
         int n = bots.size();
         for (BotController controller : new ArrayList<>(bots.values())) {

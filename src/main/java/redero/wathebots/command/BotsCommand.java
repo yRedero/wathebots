@@ -112,6 +112,13 @@ public final class BotsCommand {
                                                         .executes(BotsCommand::navProbe)))))
                         .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
                                 .executes(BotsCommand::navDump)))
+                .then(literal("autostart")
+                        .executes(BotsCommand::autoStartStatusCmd)
+                        .then(literal("on").executes(ctx -> autoStartToggleCmd(ctx, true)))
+                        .then(literal("off").executes(ctx -> autoStartToggleCmd(ctx, false)))
+                        .then(literal("delay")
+                                .then(CommandManager.argument("seconds", IntegerArgumentType.integer(1, 30))
+                                        .executes(BotsCommand::autoStartDelayCmd))))
                 .then(literal("hudtest").executes(BotsCommand::hudTestCmd))
                 .then(literal("config").executes(BotsCommand::configCmd))
                 .then(literal("reload").executes(BotsCommand::reload));
@@ -423,6 +430,45 @@ public final class BotsCommand {
                 () -> Text.literal("Triggered phrase HUD test on " + sent + " connected client(s)."),
                 false);
         return sent;
+    }
+
+    private static int autoStartStatusCmd(CommandContext<ServerCommandSource> context) {
+        var st = redero.wathebots.game.AutoStartManager.status(context.getSource().getServer().getOverworld());
+        String extra = st.countingDown()
+                ? " — starting in " + st.secondsLeft() + "s!"
+                : (st.pendingSpawns() > 0 ? " — waiting for " + st.pendingSpawns() + " spawning bot(s)" : "");
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Auto-start (all aboard incl. bots): " + (st.enabled() ? "ON" : "OFF")
+                        + " | delay=" + st.countdownSeconds() + "s"
+                        + " | aboard=" + st.readyCount() + "/" + st.totalEligible()
+                        + " (min " + st.minPlayers() + ")" + extra), false);
+        return 1;
+    }
+
+    private static int autoStartToggleCmd(CommandContext<ServerCommandSource> context, boolean enable) {
+        BotConfig cfg = BotConfig.get();
+        cfg.autoStartWhenAllReady = enable;
+        BotConfig.save();
+        if (!enable) {
+            redero.wathebots.game.AutoStartManager.reset();
+        }
+        BotConfig.applyRuntimeEffects(context.getSource().getServer());
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Auto-start when everyone (including bots) is on the train: "
+                        + (enable ? "ENABLED (delay " + cfg.autoStartCountdownSeconds + "s)" : "DISABLED") + "."), false);
+        return 1;
+    }
+
+    private static int autoStartDelayCmd(CommandContext<ServerCommandSource> context) {
+        int secs = IntegerArgumentType.getInteger(context, "seconds");
+        BotConfig cfg = BotConfig.get();
+        cfg.autoStartCountdownSeconds = Math.max(1, Math.min(30, secs));
+        BotConfig.save();
+        BotConfig.applyRuntimeEffects(context.getSource().getServer());
+        context.getSource().sendFeedback(() -> Text.literal(
+                "Auto-start countdown set to " + cfg.autoStartCountdownSeconds + "s"
+                        + (cfg.autoStartWhenAllReady ? " (auto-start ON)." : " (enable with /wathebots autostart on).")), false);
+        return 1;
     }
 
     private static int configCmd(CommandContext<ServerCommandSource> context) {

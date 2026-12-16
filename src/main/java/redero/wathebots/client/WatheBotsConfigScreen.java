@@ -316,6 +316,8 @@ public final class WatheBotsConfigScreen {
             addReadOnlyRow(cat, eb, "Door Access Mode", cfg.doorMode);
             addReadOnlyRow(cat, eb, "Brain Tick Interval", cfg.brainTickInterval + " ticks");
             addReadOnlyRow(cat, eb, "Auto-Reboard Lobby", cfg.autoReboardLobby ? "Yes" : "No");
+            addReadOnlyRow(cat, eb, "Auto-Start When All Aboard", cfg.autoStartWhenAllReady ? "Yes" : "No");
+            addReadOnlyRow(cat, eb, "Auto-Start Countdown", cfg.autoStartCountdownSeconds + "s");
             addReadOnlyRow(cat, eb, "Enable Chat Reports", cfg.enableChatReports ? "Yes" : "No");
             addReadOnlyRow(cat, eb, "Debug Clues (OP)", cfg.debugClues ? "Yes" : "No");
             addReadOnlyRow(cat, eb, "Bot Names Pool", cfg.botNames.size() + " names");
@@ -363,6 +365,19 @@ public final class WatheBotsConfigScreen {
                 .setDefaultValue(defaults.autoReboardLobby)
                 .setTooltip(Text.literal("Automatically walks bots back into the lobby ready area when a round ends."))
                 .setSaveConsumer(v -> cfg.autoReboardLobby = v)
+                .build());
+
+        cat.addEntry(eb.startBooleanToggle(Text.literal("Auto-Start When Everyone Is Aboard"), cfg.autoStartWhenAllReady)
+                .setDefaultValue(defaults.autoStartWhenAllReady)
+                .setTooltip(Text.literal("Automatically starts the round once every online player and bot is inside the lobby train."))
+                .setSaveConsumer(v -> cfg.autoStartWhenAllReady = v)
+                .build());
+
+        cat.addEntry(eb.startIntSlider(Text.literal("Auto-Start Countdown"), clamp(cfg.autoStartCountdownSeconds, 1, 30), 1, 30)
+                .setDefaultValue(defaults.autoStartCountdownSeconds)
+                .setTextGetter(v -> Text.literal(v + "s"))
+                .setTooltip(Text.literal("Seconds to wait once everyone (including bots) is aboard before starting the round."))
+                .setSaveConsumer(v -> cfg.autoStartCountdownSeconds = v)
                 .build());
 
         cat.addEntry(eb.startBooleanToggle(Text.literal("Broadcast Chat Witness Reports"), cfg.enableChatReports)
