@@ -39,6 +39,7 @@ public final class LobbyNavigator {
 
     private static final byte F_WALKABLE = 1;
     private static final byte F_DOOR = 2;
+    private static final byte F_DOUBLE_DOOR = 4;
 
     private static final int[][] DIRS_4 = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     private static final int[][] DIRS_8 = {
@@ -145,8 +146,21 @@ public final class LobbyNavigator {
 
                     if (feetState.getBlock() instanceof DoorPartBlock
                             || feetState.getBlock() instanceof DoorBlock) {
+                        // Only the LOWER half of a 2-block-tall door with floor support underneath is a walkable door cell
+                        if (feetState.getBlock() instanceof DoorBlock
+                                && feetState.get(DoorBlock.HALF) == net.minecraft.block.enums.DoubleBlockHalf.UPPER) {
+                            continue;
+                        }
+                        if (feetState.getBlock() instanceof dev.doctor4t.wathe.block.SmallDoorBlock
+                                && feetState.get(dev.doctor4t.wathe.block.SmallDoorBlock.HALF)
+                                        == net.minecraft.block.enums.DoubleBlockHalf.UPPER) {
+                            continue;
+                        }
+                        BlockPos belowDoor = m.down();
+                        VoxelShape belowDoorShape = world.getBlockState(belowDoor).getCollisionShape(world, belowDoor);
+                        if (belowDoorShape.isEmpty()) continue;
                         flags[idx] = (byte) (F_WALKABLE | F_DOOR);
-                        floorTopY[idx] = y;
+                        floorTopY[idx] = (float) ((y - 1) + belowDoorShape.getBoundingBox().maxY);
                         continue;
                     }
 
@@ -197,6 +211,19 @@ public final class LobbyNavigator {
 
                     flags[idx] = F_WALKABLE;
                     floorTopY[idx] = (float) surfaceY;
+                }
+            }
+        }
+        // Tag side-by-side vanilla double doors so A* prefers the wide 2-block opening
+        for (int x = minX; x < minX + sx; x++) {
+            for (int y = minY; y < minY + sy; y++) {
+                for (int z = minZ; z < minZ + sz; z++) {
+                    int idx = index(x, y, z);
+                    if ((flags[idx] & F_DOOR) == 0) continue;
+                    m.set(x, y, z);
+                    if (redero.wathebots.bot.movement.NavTargets.findDoubleDoorPartner(world, m).isPresent()) {
+                        flags[idx] |= F_DOUBLE_DOOR;
+                    }
                 }
             }
         }
@@ -317,9 +344,10 @@ public final class LobbyNavigator {
             for (int[] d : DIRS_8) {
                 int dx = d[0], dz = d[1];
                 boolean diag = (dx != 0 && dz != 0);
-                // No corner cutting on diagonals: require both orthogonal neighbors walkable and non-door
+                // No corner cutting on diagonals: require both orthogonal neighbors walkable (allow wide double doors)
                 if (diag) {
-                    if (curDoor) continue;
+                    boolean curDouble = (flags[cur] & F_DOUBLE_DOOR) != 0;
+                    if (curDoor && !curDouble) continue;
                     if (!hasWalkableColumn(cp.getX() + dx, cp.getY(), cp.getZ())
                             || !hasWalkableColumn(cp.getX(), cp.getY(), cp.getZ() + dz)) {
                         continue;
@@ -340,14 +368,16 @@ public final class LobbyNavigator {
                     if (rise < -2.2f) continue;
 
                     boolean nextDoor = (flags[nIdx] & F_DOOR) != 0;
-                    if (diag && nextDoor) continue;
+                    boolean curDoubleDoor = (flags[cur] & F_DOUBLE_DOOR) != 0;
+                    boolean nextDoubleDoor = (flags[nIdx] & F_DOUBLE_DOOR) != 0;
+                    if (diag && nextDoor && !nextDoubleDoor) continue;
                     if (!curDoor && !nextDoor && !edgeClear(world, cp.getX(), curTop, cp.getZ(), nx, nextTop, nz)) {
                         continue;
                     }
 
                     float stepCost = diag ? 1.414f : 1.0f;
                     if (Math.abs(rise) > 0.05f) stepCost += 0.15f;
-                    if (nextDoor) stepCost += 0.25f;
+                    if (nextDoor) stepCost += nextDoubleDoor ? 0.05f : 0.25f;
                     float candG = gScore[cur] + stepCost;
                     if (candG < gScore[nIdx]) {
                         gScore[nIdx] = candG;
@@ -368,7 +398,10 @@ public final class LobbyNavigator {
 
     private boolean hasWalkableColumn(int x, int y, int z) {
         for (int dy = -1; dy <= 1; dy++) {
-            if (isWalkable(x, y + dy, z) && (flags[index(x, y + dy, z)] & F_DOOR) == 0) return true;
+            if (isWalkable(x, y + dy, z)) {
+                byte f = flags[index(x, y + dy, z)];
+                if ((f & F_DOOR) == 0 || (f & F_DOUBLE_DOOR) != 0) return true;
+            }
         }
         return false;
     }

@@ -388,12 +388,20 @@ public class BotController {
 
                     if (needPlan) {
                         var lobbyNav = redero.wathebots.nav.LobbyNavigator.getOrBuild(world, bot.getBlockPos(), ready);
-                        BlockPos goalCell = lobbyNav != null
-                                ? lobbyNav.pickReadyStandSpot(world, ready, random)
-                                : null;
+                        // Keep the existing boarding target on first stall so bots queuing at double doors don't oscillate
+                        BlockPos goalCell;
+                        if (reboardTarget != null && ready.contains(reboardTarget) && lobbyStuckRetries < 2) {
+                            goalCell = BlockPos.ofFloored(reboardTarget);
+                        } else {
+                            goalCell = lobbyNav != null
+                                    ? lobbyNav.pickReadyStandSpot(world, ready, random)
+                                    : null;
+                        }
                         if (goalCell != null) {
                             reboardTarget = new Vec3d(goalCell.getX() + 0.5, goalCell.getY(), goalCell.getZ() + 0.5);
-                            var path = lobbyNav.computePath(world, bot.getBlockPos(), goalCell);
+                            var path = lobbyNav != null
+                                    ? lobbyNav.computePath(world, bot.getBlockPos(), goalCell)
+                                    : List.<BlockPos>of();
                             // Walk smoothly through stairs/doors without sprint-bouncing into corners
                             steering.setTarget(reboardTarget, false);
                             if (!path.isEmpty()) {

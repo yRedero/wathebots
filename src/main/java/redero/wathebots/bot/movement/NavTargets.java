@@ -213,32 +213,142 @@ public final class NavTargets {
     }
 
     /**
-     * Look up to 2 blocks straight ahead of the bot for a closed WATHE door
-     * ({@link DoorPartBlock}) or vanilla {@link DoorBlock} with unobstructed LOS.
+     * Normalize a vanilla {@link DoorBlock} position to its {@link net.minecraft.block.enums.DoubleBlockHalf#LOWER} half.
+     */
+    public static BlockPos lowerVanillaDoorPos(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null || !world.isChunkLoaded(pos)) return pos;
+        BlockState st = world.getBlockState(pos);
+        if (st.getBlock() instanceof DoorBlock
+                && st.get(DoorBlock.HALF) == net.minecraft.block.enums.DoubleBlockHalf.UPPER) {
+            return pos.down();
+        }
+        return pos;
+    }
+
+    /**
+     * If {@code pos} is one leaf of a side-by-side vanilla double door (two adjacent {@link DoorBlock}s
+     * sharing the same Y and doorway facing axis), return the partner's LOWER {@link BlockPos}.
+     */
+    public static Optional<BlockPos> findDoubleDoorPartner(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null || !world.isChunkLoaded(pos)) return Optional.empty();
+        BlockPos lower = lowerVanillaDoorPos(world, pos);
+        BlockState st = world.getBlockState(lower);
+        if (!(st.getBlock() instanceof DoorBlock)) return Optional.empty();
+        Direction facing = st.get(DoorBlock.FACING);
+        Direction left = facing.rotateYCounterclockwise();
+        Direction right = facing.rotateYClockwise();
+        for (Direction side : new Direction[]{left, right}) {
+            BlockPos cand = lower.offset(side);
+            if (!world.isChunkLoaded(cand)) continue;
+            BlockState cState = world.getBlockState(cand);
+            if (!(cState.getBlock() instanceof DoorBlock)) continue;
+            if (cState.get(DoorBlock.HALF) != net.minecraft.block.enums.DoubleBlockHalf.LOWER) continue;
+            if (cState.get(DoorBlock.FACING).getAxis() == facing.getAxis()) {
+                return Optional.of(cand.toImmutable());
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Compute a collision-safe target point through a vanilla {@link DoorBlock} doorway:
+     * <ul>
+     *   <li>For a double door with both leaves open, projects {@code botPos} into the wide central clear
+     *       band ({@code ±0.38} around the 2-block seam) so bots take full advantage of the 1.625-block
+     *       double opening without snagging on either outer hinge leaf.</li>
+     *   <li>For a single open door, reads the door's live {@link net.minecraft.util.shape.VoxelShape}
+     *       and offsets {@code 0.13} blocks away from the open 3/16-thick leaf.</li>
+     * </ul>
+     */
+    public static Vec3d vanillaDoorPassPoint(ServerWorld world, BlockPos doorPos, Vec3d botPos, double goalY) {
+        BlockPos lower = lowerVanillaDoorPos(world, doorPos);
+        BlockState st = world.getBlockState(lower);
+        if (!(st.getBlock() instanceof DoorBlock)) {
+            return new Vec3d(lower.getX() + 0.5, goalY, lower.getZ() + 0.5);
+        }
+        Optional<BlockPos> partnerOpt = findDoubleDoorPartner(world, lower);
+        if (partnerOpt.isPresent()) {
+            BlockPos partner = partnerOpt.get();
+            BlockState pState = world.getBlockState(partner);
+            if (st.get(DoorBlock.OPEN) && pState.getBlock() instanceof DoorBlock && pState.get(DoorBlock.OPEN)) {
+                double midX = (lower.getX() + partner.getX()) * 0.5 + 0.5;
+                double midZ = (lower.getZ() + partner.getZ()) * 0.5 + 0.5;
+                // Wide 1.625-block gap between outer leaves: clamp lateral lane within ±0.38 of center seam
+                if (lower.getX() != partner.getX()) {
+                    double laneX = MathHelper.clamp(botPos.x, midX - 0.38, midX + 0.38);
+                    return new Vec3d(laneX, goalY, midZ);
+                } else {
+                    double laneZ = MathHelper.clamp(botPos.z, midZ - 0.38, midZ + 0.38);
+                    return new Vec3d(midX, goalY, laneZ);
+                }
+            }
+        }
+        // Single open vanilla door: shift center away from the 0.1875-thick open door leaf
+        double cx = lower.getX() + 0.5;
+        double cz = lower.getZ() + 0.5;
+        if (st.get(DoorBlock.OPEN)) {
+            var shape = st.getCollisionShape(world, lower);
+            if (!shape.isEmpty()) {
+                Box b = shape.getBoundingBox();
+                if (b.maxX <= 0.30) cx = lower.getX() + 0.63;
+                else if (b.minX >= 0.70) cx = lower.getX() + 0.37;
+                if (b.maxZ <= 0.30) cz = lower.getZ() + 0.63;
+                else if (b.minZ >= 0.70) cz = lower.getZ() + 0.37;
+            }
+        }
+        return new Vec3d(cx, goalY, cz);
+    }
+
+    /**
+     * Look up to 2.2 blocks ahead of the bot (plus lateral shoulder feelers and double-door partners)
+     * for a closed WATHE door ({@link DoorPartBlock}) or vanilla {@link DoorBlock} with unobstructed LOS.
      */
     public static Optional<BlockPos> findClosedDoorAhead(ServerPlayerEntity bot) {
         ServerWorld world = bot.getServerWorld();
         Vec3d forward = Vec3d.fromPolar(0.0f, bot.getYaw()).normalize();
+        Vec3d perp = new Vec3d(-forward.z, 0.0, forward.x);
         Vec3d origin = bot.getPos();
+        double[] laterals = {0.0, -0.45, 0.45};
 
-        for (double dist = 0.8; dist <= 2.0; dist += 0.6) {
-            double sx = origin.x + forward.x * dist;
-            double sz = origin.z + forward.z * dist;
-            for (int dy = 0; dy <= 1; dy++) {
-                BlockPos pos = BlockPos.ofFloored(sx, origin.y + dy, sz);
-                BlockState state = world.getBlockState(pos);
-                // Exterior TrainDoorBlocks are locked by WATHE while the train is moving (crowbar-only).
-                if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
-                        && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0) {
-                    continue;
-                }
-                if (isJammedDoor(world, pos)) {
-                    continue;
-                }
-                boolean isClosed = (state.getBlock() instanceof DoorPartBlock && !state.get(DoorPartBlock.OPEN))
-                        || (state.getBlock() instanceof DoorBlock && !state.get(DoorBlock.OPEN));
-                if (isClosed && hasClearBlockSight(world, bot, pos)) {
-                    return Optional.of(pos);
+        for (double dist = 0.65; dist <= 2.25; dist += 0.55) {
+            for (double lat : laterals) {
+                double sx = origin.x + forward.x * dist + perp.x * lat;
+                double sz = origin.z + forward.z * dist + perp.z * lat;
+                for (int dy = 0; dy <= 1; dy++) {
+                    BlockPos pos = BlockPos.ofFloored(sx, origin.y + dy, sz);
+                    if (!world.isChunkLoaded(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    // Exterior TrainDoorBlocks are locked by WATHE while the train is moving (crowbar-only).
+                    if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
+                            && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0) {
+                        continue;
+                    }
+                    if (isJammedDoor(world, pos)) {
+                        continue;
+                    }
+                    if (state.getBlock() instanceof DoorPartBlock) {
+                        if (!state.get(DoorPartBlock.OPEN) && hasClearBlockSight(world, bot, pos)) {
+                            return Optional.of(pos);
+                        }
+                    } else if (state.getBlock() instanceof DoorBlock) {
+                        BlockPos lower = lowerVanillaDoorPos(world, pos);
+                        BlockState lowerState = world.getBlockState(lower);
+                        if (lowerState.getBlock() instanceof DoorBlock && !lowerState.get(DoorBlock.OPEN)
+                                && hasClearBlockSight(world, bot, lower)) {
+                            return Optional.of(lower);
+                        }
+                        // If this leaf of a double door is open, also check its partner so BOTH leaves open wide!
+                        Optional<BlockPos> partner = findDoubleDoorPartner(world, lower);
+                        if (partner.isPresent()) {
+                            BlockPos pPos = partner.get();
+                            BlockState pState = world.getBlockState(pPos);
+                            if (pState.getBlock() instanceof DoorBlock && !pState.get(DoorBlock.OPEN)
+                                    && bot.getEyePos().squaredDistanceTo(pPos.toCenterPos()) <= 3.4 * 3.4
+                                    && hasClearBlockSight(world, bot, pPos)) {
+                                return Optional.of(pPos);
+                            }
+                        }
+                    }
                 }
             }
         }

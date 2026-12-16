@@ -485,12 +485,31 @@ public class Steering {
                     actionPack.setSprinting(false);
                     return false;
                 }
+                ServerWorld doorWorld = bot.getServerWorld();
+                BlockState targetDoorState = doorWorld.getBlockState(d);
                 setDesiredLookAt(new Vec3d(d.getX() + 0.5, d.getY() + 0.8, d.getZ() + 0.5));
                 applySmoothLook(ALERT_TURN_SPEED);
-                if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
+                if (targetDoorState.getBlock() instanceof net.minecraft.block.DoorBlock) {
+                    // Use exact BlockPos interaction on vanilla doors so we never accidentally slam an open double-door partner shut!
+                    BlockPos lower = NavTargets.lowerVanillaDoorPos(doorWorld, d);
+                    BlockState lowerSt = doorWorld.getBlockState(lower);
+                    if (lowerSt.getBlock() instanceof net.minecraft.block.DoorBlock
+                            && !lowerSt.get(net.minecraft.block.DoorBlock.OPEN)) {
+                        NavTargets.interactBlock(bot, lower);
+                    }
+                    // Also swing open the paired leaf of a double door so bots use the full 2-block-wide opening
+                    NavTargets.findDoubleDoorPartner(doorWorld, lower).ifPresent(partner -> {
+                        BlockState pSt = doorWorld.getBlockState(partner);
+                        if (pSt.getBlock() instanceof net.minecraft.block.DoorBlock
+                                && !pSt.get(net.minecraft.block.DoorBlock.OPEN)) {
+                            NavTargets.interactBlock(bot, partner);
+                        }
+                    });
+                    doorCooldownTicks = 12;
+                } else if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 28.0f) {
                     actionPack.start(ActionType.USE, Action.once());
                     doorCooldownTicks = DOOR_COOLDOWN_TICKS;
-                    BlockState opened = bot.getServerWorld().getBlockState(d);
+                    BlockState opened = doorWorld.getBlockState(d);
                     // Only close interior cabin doors behind us — never close exterior vestibule doors!
                     if (opened.getBlock() instanceof SmallDoorBlock
                             && !(opened.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock)) {
@@ -530,27 +549,54 @@ public class Steering {
             return false;
         }
 
-        // Smooth doorway centering: if our feet are inside/adjacent to an open door block,
-        // nudge perpendicular axis toward the door center so we don't snag on the doorframe
+        // Smooth doorway centering for both WATHE doors and vanilla single/double doors:
+        // guides bots through the wide center seam of double doors and away from open hinge leaves
+        ServerWorld steerWorld = bot.getServerWorld();
         Vec3d doorGoal = goal;
+        boolean passingDoor = false;
+        boolean passingDoubleDoor = false;
         BlockPos curPos = bot.getBlockPos();
-        if (bot.getServerWorld().getBlockState(curPos).getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock) {
+        BlockState curState = steerWorld.getBlockState(curPos);
+        BlockPos activeWp = (followingPath && waypoints != null && wpIndex < waypoints.size())
+                ? waypoints.get(wpIndex) : null;
+        BlockState wpState = activeWp != null && steerWorld.isChunkLoaded(activeWp)
+                ? steerWorld.getBlockState(activeWp) : null;
+
+        if (curState.getBlock() instanceof net.minecraft.block.DoorBlock) {
+            passingDoor = true;
+            passingDoubleDoor = NavTargets.findDoubleDoorPartner(steerWorld, curPos).isPresent();
+            Vec3d passPt = NavTargets.vanillaDoorPassPoint(steerWorld, curPos, bot.getPos(), goal.y);
+            if (Math.hypot(passPt.x - bot.getX(), passPt.z - bot.getZ()) >= 0.22) {
+                doorGoal = passPt;
+            }
+        } else if (wpState != null && wpState.getBlock() instanceof net.minecraft.block.DoorBlock
+                && bot.squaredDistanceTo(activeWp.toCenterPos()) <= 3.0 * 3.0) {
+            passingDoor = true;
+            passingDoubleDoor = NavTargets.findDoubleDoorPartner(steerWorld, activeWp).isPresent();
+            doorGoal = NavTargets.vanillaDoorPassPoint(steerWorld, activeWp, bot.getPos(), goal.y);
+        } else if (curState.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock) {
+            passingDoor = true;
             doorGoal = new Vec3d(curPos.getX() + 0.5, goal.y, curPos.getZ() + 0.5);
             if (Math.hypot(doorGoal.x - bot.getX(), doorGoal.z - bot.getZ()) < 0.35) {
                 doorGoal = goal;
             }
+        } else if (wpState != null && wpState.getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock
+                && bot.squaredDistanceTo(activeWp.toCenterPos()) <= 2.4 * 2.4) {
+            passingDoor = true;
         }
 
-        // Compute desired direction vector + local separation from nearby players
+        // Compute desired direction vector + local separation from nearby players (softened in doorways so bots don't get shoved into frames)
         Vec3d moveDir = new Vec3d(doorGoal.x - bot.getX(), 0.0, doorGoal.z - bot.getZ()).normalize();
         Vec3d sep = computeSeparation();
         if (sep.lengthSquared() > 0.001) {
-            moveDir = moveDir.add(sep.multiply(0.95)).normalize();
+            double sepWeight = passingDoor ? (passingDoubleDoor ? 0.50 : 0.30) : 0.95;
+            moveDir = moveDir.add(sep.multiply(sepWeight)).normalize();
         }
 
         // Obstacle feelers: gently deflect around chairs, stools, tables, and wall corners
+        // (disabled while cleanly aligned through a doorway so feelers never bounce off the jamb into the door leaf)
         double desiredAngle = Math.atan2(moveDir.z, moveDir.x);
-        if (isBlockedAhead(desiredAngle, 0.95)) {
+        if (!passingDoor && isBlockedAhead(desiredAngle, 0.95)) {
             double leftAngle = desiredAngle - Math.toRadians(42);
             double rightAngle = desiredAngle + Math.toRadians(42);
             double wideLeft = desiredAngle - Math.toRadians(76);
@@ -589,8 +635,8 @@ public class Steering {
         double rightZ = -Math.sin(yawRad);
         float forward = (float) MathHelper.clamp(moveDir.x * fwdX + moveDir.z * fwdZ, -0.4, 1.0);
         float strafe = (float) MathHelper.clamp(moveDir.x * rightX + moveDir.z * rightZ, -0.85, 0.85);
-        // Subtle organic strafe weave so bots don't march in dead-straight robotic lines
-        if (gaitAmplitude > 0.0f && forward > 0.5f && backoffTicks == 0 && yieldTicks == 0) {
+        // Subtle organic strafe weave so bots don't march in dead-straight robotic lines (paused inside doorways)
+        if (!passingDoor && gaitAmplitude > 0.0f && forward > 0.5f && backoffTicks == 0 && yieldTicks == 0) {
             gaitTick++;
             float weave = (float) Math.sin(gaitTick * 0.12) * gaitAmplitude;
             strafe = MathHelper.clamp(strafe + weave, -0.85f, 0.85f);
