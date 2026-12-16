@@ -122,7 +122,9 @@ public class InnocentBehavior implements RoleBehavior {
         var droppedGuns = bot.getServerWorld().getEntitiesByClass(
                 net.minecraft.entity.ItemEntity.class,
                 bot.getBoundingBox().expand(10.0),
-                item -> !item.isRemoved() && item.getStack().isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS));
+                item -> !item.isRemoved()
+                        && item.getStack().isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS)
+                        && !bot.equals(item.getOwner()));
         if (!droppedGuns.isEmpty() && !redero.wathebots.game.WatheActions.hasItem(
                 bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))) {
             var gunItem = droppedGuns.get(0);

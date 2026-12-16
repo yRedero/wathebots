@@ -47,11 +47,15 @@ public class KillerBehavior implements RoleBehavior {
     }
 
     private static final double STAB_RANGE = 2.8;
+    private static final double KNIFE_PREPARE_RANGE = 4.6;
+    private static final double KNIFE_ABORT_RANGE = 5.6;
     private static final double WITNESS_RANGE = 14.0;
 
     private final Set<UUID> teammates = new HashSet<>();
     private UUID targetId;
     private int reactionTicks;
+    private int knifeChargeTicks;
+    private int knifeTargetWindup;
     private int cooldownWalkAwayTicks;
     private int holsterDelayTicks;
     private int rebuyCheckTicks;
@@ -76,6 +80,8 @@ public class KillerBehavior implements RoleBehavior {
         teammates.clear();
         targetId = null;
         reactionTicks = 0;
+        knifeChargeTicks = 0;
+        knifeTargetWindup = 0;
         holsterDelayTicks = 0;
         roofAmbushCooldownTicks = 0;
         // Let the lobby scatter along the train before hunting (20–40s, scaled by personality)
@@ -355,7 +361,9 @@ public class KillerBehavior implements RoleBehavior {
         }
 
         double dist = bot.distanceTo(target);
-        if (dist <= STAB_RANGE && redero.wathebots.bot.BotSight.canSee(bot, target)) {
+        boolean alreadyCharging = knifeTargetWindup > 0 && bot.isUsingItem() && bot.getActiveItem().isOf(WatheItems.KNIFE);
+        double engageRange = alreadyCharging ? KNIFE_ABORT_RANGE : KNIFE_PREPARE_RANGE;
+        if (dist <= engageRange && redero.wathebots.bot.BotSight.canSee(bot, target)) {
             List<ServerPlayerEntity> witnesses = findWitnesses(bot, target);
             boolean canKill;
             ServerPlayerEntity frameWitness = null;
@@ -375,49 +383,65 @@ public class KillerBehavior implements RoleBehavior {
                 float lureChance = activeStrategy == KillerStrategy.FIRECRACKER_LURER ? 0.80f : 0.35f;
                 if (witnesses.size() >= 1 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
                         && ctx.random.nextFloat() < lureChance) {
+                    WatheActions.cancelKnifePrepare(bot);
                     ctx.requestHoldItem(14);
                     WatheActions.tryUseFirecracker(bot);
                     holsterDelayTicks = 6;
                 }
                 holsterKnife(bot);
                 reactionTicks = 0;
+                knifeChargeTicks = 0;
+                knifeTargetWindup = 0;
                 cooldownWalkAwayTicks = 40 + ctx.random.nextInt(60);
                 targetId = null;
                 ctx.tickWander(false);
                 return;
             }
 
-            // Item 5.2: request explicit 16t hold window while drawing knife to stab
-            ctx.requestHoldItem(16);
-            WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
+            // Raise knife with WATHE's real prepare sound + UseAction.SPEAR animation and reactable windup (~1.0-1.8s)
+            ctx.requestHoldItem(20);
+            if (!WatheActions.beginKnifePrepare(bot)) {
+                holsterKnife(bot);
+                knifeChargeTicks = 0;
+                knifeTargetWindup = 0;
+                return;
+            }
+            if (knifeTargetWindup <= 0) {
+                int base = Math.max(18, ctx.personality.reactionDelayTicks(ctx.random, 22, 38));
+                if (secretMurderRound) base = Math.max(16, Math.round(base * 0.85f));
+                knifeTargetWindup = base;
+                knifeChargeTicks = 0;
+            }
+            knifeChargeTicks++;
             ctx.steering.face(target.getEyePos());
-            if (reactionTicks <= 0) {
-                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 24);
-                if (secretMurderRound) base = Math.max(5, Math.round(base * 0.7f));
-                reactionTicks = base;
+            if (dist > 1.85) {
+                // Close distance at realistic knife-charging walk speed
+                ctx.steering.walkPreciselyTo(target.getPos(), 0.58f);
             } else {
-                reactionTicks--;
-                if (reactionTicks == 0) {
-                    ctx.requestHoldItem(12);
-                    if (WatheActions.tryStab(bot, target)) {
-                        targetId = null;
-                        holsterDelayTicks = 12;
-                        if (frameWitness != null) {
-                            String wName = frameWitness.getName().getString();
-                            BotReportBus.reportSighting(
-                                    ctx,
-                                    frameWitness.getUuid(),
-                                    wName,
-                                    "WAIT — " + wName + " just killed " + target.getName().getString() + " right in front of me!",
-                                    0.58f,
-                                    true);
-                        }
-                        cooldownWalkAwayTicks = (lateRound ? 80 : 160) + ctx.random.nextInt(lateRound ? 90 : 200);
-                        ctx.steering.stop();
-                        // Rotate strategy immediately after every kill!
-                        rotateStrategy(ctx, false);
+                ctx.steering.holdStill();
+            }
+            if (knifeChargeTicks >= knifeTargetWindup && dist <= STAB_RANGE) {
+                ctx.requestHoldItem(12);
+                if (WatheActions.tryStab(bot, target)) {
+                    targetId = null;
+                    knifeChargeTicks = 0;
+                    knifeTargetWindup = 0;
+                    reactionTicks = 0;
+                    holsterDelayTicks = 12;
+                    if (frameWitness != null) {
+                        String wName = frameWitness.getName().getString();
+                        BotReportBus.reportSighting(
+                                ctx,
+                                frameWitness.getUuid(),
+                                wName,
+                                "yo " + wName + " just killed " + target.getName().getString() + " right in front of me!",
+                                0.58f,
+                                true);
                     }
-                    return;
+                    cooldownWalkAwayTicks = (lateRound ? 80 : 160) + ctx.random.nextInt(lateRound ? 90 : 200);
+                    ctx.steering.stop();
+                    // Rotate strategy immediately after every kill!
+                    rotateStrategy(ctx, false);
                 }
             }
             return;
@@ -426,6 +450,8 @@ public class KillerBehavior implements RoleBehavior {
         // Stalk toward the target with empty hands (using A* pathing via moveTo)
         holsterKnife(bot);
         reactionTicks = 0;
+        knifeChargeTicks = 0;
+        knifeTargetWindup = 0;
         if (!ctx.steering.hasTarget() || ctx.steering.target().squaredDistanceTo(target.getPos()) > 9.0) {
             boolean sprint = dist > 10.0 && (ctx.personality.aggression > 0.5f
                     || activeStrategy == KillerStrategy.BLACKOUT_STRIKER && blackout);
@@ -569,7 +595,16 @@ public class KillerBehavior implements RoleBehavior {
         }
     }
 
+    @Override
+    public void onStop(BotController ctx) {
+        holsterKnife(ctx.bot);
+        reactionTicks = 0;
+        knifeChargeTicks = 0;
+        knifeTargetWindup = 0;
+    }
+
     private void holsterKnife(ServerPlayerEntity bot) {
+        WatheActions.cancelKnifePrepare(bot);
         WatheActions.enforceEmptyHand(bot, true);
     }
 

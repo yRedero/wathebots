@@ -36,6 +36,13 @@ public class VigilanteBehavior implements RoleBehavior {
         ServerPlayerEntity bot = ctx.bot;
         if (shotCooldownTicks > 0) shotCooldownTicks--;
 
+        // Keep the revolver visibly in hand during WATHE's 4-tick non-killer drop delay
+        if (ctx.isRevolverDropPending()) {
+            aimTicks = 0;
+            fallback.tick(ctx);
+            return;
+        }
+
         boolean hasGun = WatheActions.hasItem(bot, s -> s.isIn(WatheItemTags.GUNS));
         if (hasGun && shotCooldownTicks == 0) {
             ServerPlayerEntity suspect = findVisibleSuspect(ctx);
@@ -61,6 +68,7 @@ public class VigilanteBehavior implements RoleBehavior {
                                 : WatheActions.tryShootMiss(bot, suspect.getName().getString());
                         if (fired) {
                             shotCooldownTicks = 60;
+                            ctx.requestHoldItem(8);
                         }
                         return;
                     }
@@ -71,7 +79,7 @@ public class VigilanteBehavior implements RoleBehavior {
 
         aimTicks = 0;
         // Keep revolver holstered when not actively aiming at a suspect (Item 5)
-        if (bot.getMainHandStack().isIn(WatheItemTags.GUNS)) {
+        if (!ctx.isRevolverDropPending() && bot.getMainHandStack().isIn(WatheItemTags.GUNS)) {
             WatheActions.enforceEmptyHand(bot, false);
         }
         fallback.tick(ctx);

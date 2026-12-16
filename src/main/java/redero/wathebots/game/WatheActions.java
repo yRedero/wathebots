@@ -211,6 +211,36 @@ public final class WatheActions {
     }
 
     /**
+     * Begin raising the knife just like a real player holding right-click on {@link WatheItems#KNIFE}:
+     * equips the knife, calls {@link ServerPlayerEntity#setCurrentHand(Hand)} (which syncs WATHE's
+     * {@code UseAction.SPEAR} raised-arm animation to all watching clients), and broadcasts
+     * {@link WatheSounds#ITEM_KNIFE_PREPARE}.
+     */
+    public static boolean beginKnifePrepare(ServerPlayerEntity killer) {
+        if (killer == null || !killer.isAlive() || killer.isSpectator()) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
+        if (equipFromInventory(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
+
+        if (!killer.isUsingItem() || !killer.getActiveItem().isOf(WatheItems.KNIFE)) {
+            killer.setCurrentHand(Hand.MAIN_HAND);
+            killer.getServerWorld().playSound(null, killer.getX(), killer.getY(), killer.getZ(),
+                    WatheSounds.ITEM_KNIFE_PREPARE, SoundCategory.PLAYERS, 1.0f, 1.0f);
+            BotRegistry.broadcastNoise(killer.getServerWorld(), killer.getPos(), 9.0,
+                    killer.getUuid(), "knife_prepare", 0.45f);
+        }
+        return true;
+    }
+
+    /** Lower a raised knife animation cleanly (e.g. before holstering or transitioning into a stab). */
+    public static void cancelKnifePrepare(ServerPlayerEntity killer) {
+        if (killer != null && killer.isUsingItem() && killer.getActiveItem().isOf(WatheItems.KNIFE)) {
+            killer.clearActiveItem();
+        }
+    }
+
+    /**
      * Stab a target through WATHE's official {@link KnifeStabPayload.Receiver}.
      * Enforces held knife and cooldown here because the receiver itself only checks range.
      */
@@ -228,12 +258,15 @@ public final class WatheActions {
         if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
         if (equipFromInventory(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
 
+        // Release raised-knife UseAction.SPEAR pose right before striking so the stab swing plays cleanly
+        cancelKnifePrepare(killer);
         new KnifeStabPayload.Receiver().receive(
                 new KnifeStabPayload(target.getId()),
                 new BotContext(killer));
+        killer.swingHand(Hand.MAIN_HAND, true);
         // Broadcast stab sound world-wide so nearby players/witnesses reliably hear it
         killer.getServerWorld().playSound(null, target.getX(), target.getY(), target.getZ(),
-                dev.doctor4t.wathe.index.WatheSounds.ITEM_KNIFE_STAB, SoundCategory.PLAYERS, 1.0f, 1.0f);
+                WatheSounds.ITEM_KNIFE_STAB, SoundCategory.PLAYERS, 1.0f, 1.0f);
         BotRegistry.broadcastNoise(killer.getServerWorld(), target.getPos(), 12.0,
                 killer.getUuid(), "knife", 0.65f);
         var killerRole = GameWorldComponent.KEY.get(killer.getWorld()).getRole(killer);
@@ -251,23 +284,77 @@ public final class WatheActions {
         if (!shooter.isAlive() || shooter.isSpectator() || !target.isAlive() || target.isSpectator()) {
             return false;
         }
-        if (!GameWorldComponent.KEY.get(shooter.getWorld()).isRunning()) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(shooter.getWorld());
+        if (!game.isRunning()) return false;
         if (shooter.distanceTo(target) >= GUN_RANGE) return false;
         if (!redero.wathebots.bot.BotSight.canSee(shooter, target)) return false;
         if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
         ItemStack gun = shooter.getMainHandStack();
         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
 
+        // Detect non-murderer revolver hit before payload resolves so we guarantee the penalty drop
+        boolean shotNonKillerWithRevolver = gun.isOf(WatheItems.REVOLVER)
+                && !game.canUseKillerFeatures(target)
+                && !shooter.isCreative();
+
         new GunShootPayload.Receiver().receive(
                 new GunShootPayload(target.getId()),
                 new BotContext(shooter));
+        if (shotNonKillerWithRevolver) {
+            BotRegistry reg = BotRegistry.get();
+            var ctrl = reg != null ? reg.byUuid(shooter.getUuid()) : null;
+            if (ctrl != null) {
+                ctrl.scheduleRevolverDropVerify();
+            }
+        }
         BotRegistry.broadcastNoise(shooter.getServerWorld(), shooter.getPos(), 32.0,
                 shooter.getUuid(), "gunshot", 1.0f);
-        var shooterRole = GameWorldComponent.KEY.get(shooter.getWorld()).getRole(shooter);
-        var victimRole = GameWorldComponent.KEY.get(target.getWorld()).getRole(target);
+        var shooterRole = game.getRole(shooter);
+        var victimRole = game.getRole(target);
         LOGGER.info("[wathebots] {} ({}) shot at {} ({})",
                 shooter.getName().getString(), shooterRole == null ? "?" : shooterRole.identifier().getPath(),
                 target.getName().getString(), victimRole == null ? "?" : victimRole.identifier().getPath());
+        return true;
+    }
+
+    /**
+     * Deterministic fallback matching WATHE's 4-tick revolver drop penalty when a bot shoots
+     * a non-murderer and still retains a {@link WatheItems#REVOLVER} after WATHE's scheduler fires.
+     */
+    public static boolean dropRevolverPenalty(ServerPlayerEntity bot) {
+        if (bot == null || !bot.isAlive() || bot.isSpectator() || bot.isCreative()) return false;
+        PlayerInventory inv = bot.getInventory();
+        int gunSlot = -1;
+        ItemStack selected = inv.getStack(inv.selectedSlot);
+        if (!selected.isEmpty() && selected.isOf(WatheItems.REVOLVER)) {
+            gunSlot = inv.selectedSlot;
+        } else {
+            for (int i = 0; i < inv.size(); i++) {
+                ItemStack st = inv.getStack(i);
+                if (!st.isEmpty() && st.isOf(WatheItems.REVOLVER)) {
+                    gunSlot = i;
+                    break;
+                }
+            }
+        }
+        if (gunSlot < 0) return false;
+        ItemStack stack = inv.getStack(gunSlot);
+        stack.decrement(1);
+        if (stack.isEmpty()) {
+            inv.setStack(gunSlot, ItemStack.EMPTY);
+        }
+        net.minecraft.entity.ItemEntity dropped = bot.dropItem(WatheItems.REVOLVER.getDefaultStack(), false, false);
+        if (dropped != null) {
+            dropped.setPickupDelay(10);
+            dropped.setThrower(bot);
+        }
+        try {
+            dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(bot).setMood(0.0f);
+        } catch (Exception ignored) {}
+        bot.currentScreenHandler.sendContentUpdates();
+        enforceEmptyHand(bot, false);
+        LOGGER.info("[wathebots] {} dropped revolver after shooting non-killer (guaranteed fallback)",
+                bot.getName().getString());
         return true;
     }
 

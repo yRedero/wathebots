@@ -107,6 +107,11 @@ public class BotController {
     private boolean roofAmbushOnly;
     private int roofTimerTicks;
     private UUID ambushTargetId;
+    private int ambushWindupTicks;
+    private int ambushTargetWindup;
+
+    // Guaranteed non-killer revolver drop check (runs 2 ticks after WATHE's 4-tick Scheduler drop)
+    private int pendingRevolverDropTicks;
 
     // Item 5.2 / 5.4: explicit held-item window & contraband watchdog
     private int allowHeldItemTicks;
@@ -223,6 +228,9 @@ public class BotController {
         this.roofRoute = null;
         this.roofTimerTicks = 0;
         this.ambushTargetId = null;
+        this.ambushWindupTicks = 0;
+        this.ambushTargetWindup = 0;
+        this.pendingRevolverDropTicks = 0;
         this.allowHeldItemTicks = 0;
         this.contrabandHeldNoWindowTicks = 0;
         this.watchdogCooldownTicks = 0;
@@ -289,6 +297,10 @@ public class BotController {
             this.behavior.onStop(this);
             this.behavior = null;
         }
+        this.pendingRevolverDropTicks = 0;
+        this.ambushWindupTicks = 0;
+        this.ambushTargetWindup = 0;
+        redero.wathebots.game.WatheActions.cancelKnifePrepare(bot);
         this.navGoal = null;
         AsyncPathfinder.cancel(bot.getUuid());
         this.steering.stop();
@@ -459,9 +471,27 @@ public class BotController {
         }
     }
 
+    /** Schedule a 6-tick check after shooting a non-murderer so the revolver is always dropped. */
+    public void scheduleRevolverDropVerify() {
+        this.pendingRevolverDropTicks = 6;
+        requestHoldItem(6);
+    }
+
+    /** True while waiting for WATHE's 4-tick revolver drop delay after hitting a non-murderer. */
+    public boolean isRevolverDropPending() {
+        return pendingRevolverDropTicks > 0;
+    }
+
     private void tickInGame() {
         // Item 3.4: proactive wall-suffocation rescue (runs every tick, cheap grid check)
         guardAgainstWallSuffocation();
+        // Deterministic verification that shooting a non-murderer always drops the revolver
+        if (pendingRevolverDropTicks > 0) {
+            pendingRevolverDropTicks--;
+            if (pendingRevolverDropTicks == 0) {
+                redero.wathebots.game.WatheActions.dropRevolverPenalty(bot);
+            }
+        }
         // Item 5.2: per-tick empty-hand enforcement & watchdog
         tickEmptyHandGuard();
 
@@ -1030,6 +1060,9 @@ public class BotController {
         roofRoute = null;
         roofTimerTicks = 0;
         ambushTargetId = null;
+        ambushWindupTicks = 0;
+        ambushTargetWindup = 0;
+        redero.wathebots.game.WatheActions.cancelKnifePrepare(bot);
         steering.setSuppressDoorAutoOpen(false);
         steering.holdStill(false);
         redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
@@ -1301,8 +1334,10 @@ public class BotController {
                     }
                     if (loneTarget != null) {
                         ambushTargetId = loneTarget.getUuid();
-                        requestHoldItem(24);
-                        redero.wathebots.game.WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
+                        requestHoldItem(28);
+                        redero.wathebots.game.WatheActions.beginKnifePrepare(bot);
+                        ambushWindupTicks = 0;
+                        ambushTargetWindup = Math.max(16, personality.reactionDelayTicks(random, 18, 30));
                         roofPhase = RoofPhase.AMBUSH_STRIKE;
                         roofTimerTicks = 0;
                         LOGGER.info("[wathebots] {} ambush striking {} from ledge!", name, loneTarget.getName().getString());
@@ -1315,21 +1350,27 @@ public class BotController {
                         ? bot.getServer().getPlayerManager().getPlayer(ambushTargetId) : null;
                 if (target == null || !target.isAlive() || target.isSpectator()
                         || target.squaredDistanceTo(bot) > 6.0 * 6.0) {
+                    redero.wathebots.game.WatheActions.cancelKnifePrepare(bot);
                     redero.wathebots.game.WatheActions.enforceEmptyHand(bot, true);
                     roofAmbushOnly = false;
                     roofPhase = RoofPhase.CLIMB_LADDER;
                     roofTimerTicks = 0;
                     ambushTargetId = null;
+                    ambushWindupTicks = 0;
+                    ambushTargetWindup = 0;
                     return;
                 }
-                requestHoldItem(12);
+                requestHoldItem(16);
+                redero.wathebots.game.WatheActions.beginKnifePrepare(bot);
+                ambushWindupTicks++;
                 steering.face(target.getEyePos());
-                // Step inward past the ledge toward insideStand / target
+                // Step inward past the ledge toward insideStand / target at realistic charging pace
                 Vec3d stepGoal = bot.squaredDistanceTo(target) > 2.4 * 2.4
                         ? roofRoute.insideStand().toCenterPos()
                         : target.getPos();
-                steering.walkPreciselyTo(stepGoal, 0.90f);
-                if (bot.distanceTo(target) <= 2.6 && BotSight.canSee(bot, target)) {
+                steering.walkPreciselyTo(stepGoal, 0.65f);
+                if (ambushWindupTicks >= ambushTargetWindup
+                        && bot.distanceTo(target) <= 2.6 && BotSight.canSee(bot, target)) {
                     boolean struck = redero.wathebots.game.WatheActions.tryStab(bot, target)
                             || redero.wathebots.game.WatheActions.tryShoot(bot, target);
                     if (struck) {
