@@ -461,6 +461,13 @@ public class Steering {
             }
             if (door.isPresent()) {
                 BlockPos d = door.get();
+                if (NavTargets.isJammedDoor(bot.getServerWorld(), d)) {
+                    doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                    backoffTicks = BACKOFF_DURATION_TICKS;
+                    backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
+                    actionPack.setSprinting(false);
+                    return false;
+                }
                 if ("keys".equalsIgnoreCase(BotConfig.get().doorMode) && !tryEquipDoorKey(d)) {
                     // Fallback: if trapped inside another player's cabin, press the custom door-side exit button
                     Optional<BlockPos> exitBtn = NavTargets.findDoorExitButton(bot.getServerWorld(), d);
@@ -499,14 +506,22 @@ public class Steering {
             if (dSq > 3.5 * 3.5) {
                 pendingCloseCabinDoor = null;
             } else if (dSq >= 1.6 * 1.6) {
-                BlockState st = bot.getServerWorld().getBlockState(pendingCloseCabinDoor);
-                if (st.getBlock() instanceof SmallDoorBlock && st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)) {
+                ServerWorld world = bot.getServerWorld();
+                BlockState st = world.getBlockState(pendingCloseCabinDoor);
+                if (st.getBlock() instanceof SmallDoorBlock
+                        && !(st.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock)
+                        && st.get(dev.doctor4t.wathe.block.DoorPartBlock.OPEN)
+                        && !NavTargets.isJammedDoor(world, pendingCloseCabinDoor)) {
                     setDesiredLookAt(pendingCloseCabinDoor.toCenterPos());
                     applySmoothLook(ALERT_TURN_SPEED);
-                    actionPack.start(ActionType.USE, Action.once());
-                    doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                    if (Math.abs(MathHelper.wrapDegrees(desiredYaw - bot.getYaw())) <= 32.0f) {
+                        NavTargets.interactBlock(bot, pendingCloseCabinDoor);
+                        doorCooldownTicks = DOOR_COOLDOWN_TICKS;
+                        pendingCloseCabinDoor = null;
+                    }
+                } else {
+                    pendingCloseCabinDoor = null;
                 }
-                pendingCloseCabinDoor = null;
             }
         }
 

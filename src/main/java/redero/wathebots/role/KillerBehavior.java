@@ -398,21 +398,6 @@ public class KillerBehavior implements RoleBehavior {
             } else {
                 reactionTicks--;
                 if (reactionTicks == 0) {
-                    // On an open-sky outside carriage with 0 witnesses, try knocking the target off the train!
-                    if (witnesses.isEmpty() && bot.getServerWorld().isSkyVisible(target.getBlockPos())
-                            && ctx.random.nextFloat() < 0.45f) {
-                        var dir = target.getPos().subtract(bot.getPos());
-                        double sideZ = target.getZ() >= -536.0 ? 1.0 : -1.0;
-                        target.addVelocity(dir.x * 0.12, 0.28, sideZ * 0.72);
-                        target.velocityModified = true;
-                        bot.swingHand(net.minecraft.util.Hand.MAIN_HAND);
-                        targetId = null;
-                        ctx.requestHoldItem(12);
-                        holsterDelayTicks = 10;
-                        cooldownWalkAwayTicks = 100 + ctx.random.nextInt(120);
-                        rotateStrategy(ctx, false);
-                        return;
-                    }
                     ctx.requestHoldItem(12);
                     if (WatheActions.tryStab(bot, target)) {
                         targetId = null;

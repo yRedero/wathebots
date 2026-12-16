@@ -218,11 +218,13 @@ public final class WatheActions {
         if (!killer.isAlive() || killer.isSpectator() || !target.isAlive() || target.isSpectator()) {
             return false;
         }
-        // Only killers may stab (never civilians)
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) {
+        // Only killers in an active round with clear LOS may stab (never civilians or through walls)
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) {
             return false;
         }
         if (killer.distanceTo(target) > STAB_RANGE) return false;
+        if (!redero.wathebots.bot.BotSight.canSee(killer, target)) return false;
         if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
         if (equipFromInventory(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
 
@@ -249,7 +251,9 @@ public final class WatheActions {
         if (!shooter.isAlive() || shooter.isSpectator() || !target.isAlive() || target.isSpectator()) {
             return false;
         }
+        if (!GameWorldComponent.KEY.get(shooter.getWorld()).isRunning()) return false;
         if (shooter.distanceTo(target) >= GUN_RANGE) return false;
+        if (!redero.wathebots.bot.BotSight.canSee(shooter, target)) return false;
         if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
         ItemStack gun = shooter.getMainHandStack();
         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
@@ -294,8 +298,10 @@ public final class WatheActions {
         if (!killer.isAlive() || killer.isSpectator() || !target.isAlive() || target.isSpectator()) {
             return false;
         }
+        if (!GameWorldComponent.KEY.get(killer.getWorld()).isRunning()) return false;
         if (!isPsychoActive(killer)) return false;
         if (killer.distanceTo(target) > 3.2) return false;
+        if (!redero.wathebots.bot.BotSight.canSee(killer, target)) return false;
         if (equipFromInventory(killer, s -> s.isOf(WatheItems.BAT)) < 0) return false;
         if (killer.getAttackCooldownProgress(0.5f) < 0.95f) return false;
 
@@ -315,11 +321,13 @@ public final class WatheActions {
      */
     public static boolean tryCrowbarDoor(ServerPlayerEntity killer, BlockPos doorPos) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
         if (killer.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) return false;
         if (killer.squaredDistanceTo(doorPos.toCenterPos()) > 3.2 * 3.2) return false;
 
         var world = killer.getServerWorld();
+        if (!redero.wathebots.bot.movement.NavTargets.hasClearBlockSight(world, killer, doorPos)) return false;
         BlockState state = world.getBlockState(doorPos);
         BlockPos lower = (state.getBlock() instanceof SmallDoorBlock
                 && state.get(SmallDoorBlock.HALF) == DoubleBlockHalf.UPPER)
@@ -345,7 +353,9 @@ public final class WatheActions {
      */
     public static boolean tryUseFirecracker(ServerPlayerEntity killer) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.FIRECRACKER)) return false;
         if (equipFromInventory(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
         var world = killer.getServerWorld();
         FirecrackerEntity fc = WatheEntities.FIRECRACKER.create(world);
@@ -366,8 +376,11 @@ public final class WatheActions {
      */
     public static boolean tryBagBody(ServerPlayerEntity killer, PlayerBodyEntity body) {
         if (!killer.isAlive() || killer.isSpectator() || body == null || body.isRemoved()) return false;
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.BODY_BAG)) return false;
         if (killer.squaredDistanceTo(body) > 3.2 * 3.2) return false;
+        if (!redero.wathebots.bot.BotSight.canSee(killer, body)) return false;
         if (equipFromInventory(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
         var world = killer.getServerWorld();
         body.discard();
@@ -390,9 +403,12 @@ public final class WatheActions {
      */
     public static boolean tryPoisonTray(ServerPlayerEntity killer, BlockPos trayPos) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.POISON_VIAL)) return false;
         if (killer.squaredDistanceTo(trayPos.toCenterPos()) > 3.2 * 3.2) return false;
         var world = killer.getServerWorld();
+        if (!redero.wathebots.bot.movement.NavTargets.hasClearBlockSight(world, killer, trayPos)) return false;
         if (!(world.getBlockEntity(trayPos) instanceof dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity plate)) {
             return false;
         }
@@ -412,11 +428,15 @@ public final class WatheActions {
      */
     public static boolean tryPlaceScorpion(ServerPlayerEntity killer, BlockPos bedPos) {
         if (!killer.isAlive() || killer.isSpectator()) return false;
-        if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(killer.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(killer)) return false;
+        if (killer.getItemCooldownManager().isCoolingDown(WatheItems.SCORPION)) return false;
         if (killer.squaredDistanceTo(bedPos.toCenterPos()) > 3.2 * 3.2) return false;
         var world = killer.getServerWorld();
+        if (!redero.wathebots.bot.movement.NavTargets.hasClearBlockSight(world, killer, bedPos)) return false;
         var st = world.getBlockState(bedPos);
         if (!(st.getBlock() instanceof dev.doctor4t.wathe.block.TrimmedBedBlock)) return false;
+        if (st.get(dev.doctor4t.wathe.block.TrimmedBedBlock.OCCUPIED)) return false;
         BlockPos headPos = st.get(dev.doctor4t.wathe.block.TrimmedBedBlock.PART) == net.minecraft.block.enums.BedPart.HEAD
                 ? bedPos : bedPos.offset(st.get(dev.doctor4t.wathe.block.TrimmedBedBlock.FACING));
         if (!(world.getBlockEntity(headPos) instanceof dev.doctor4t.wathe.block_entity.TrimmedBedBlockEntity bedBe)) {
@@ -441,6 +461,9 @@ public final class WatheActions {
     }
 
     public static boolean tryBuy(ServerPlayerEntity bot, Item item) {
+        if (!bot.isAlive() || bot.isSpectator()) return false;
+        GameWorldComponent game = GameWorldComponent.KEY.get(bot.getWorld());
+        if (!game.isRunning() || !game.canUseKillerFeatures(bot)) return false;
         int idx = shopIndexOf(item);
         if (idx < 0) return false;
         PlayerShopComponent shop = PlayerShopComponent.KEY.get(bot);

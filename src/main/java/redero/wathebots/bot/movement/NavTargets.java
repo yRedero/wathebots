@@ -201,6 +201,17 @@ public final class NavTargets {
         return hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(targetPos);
     }
 
+    /** True if {@code pos} (lower or upper half) is a WATHE {@link dev.doctor4t.wathe.block.SmallDoorBlock} jammed by a lockpick. */
+    public static boolean isJammedDoor(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null || !world.isChunkLoaded(pos)) return false;
+        BlockState state = world.getBlockState(pos);
+        if (!(state.getBlock() instanceof dev.doctor4t.wathe.block.SmallDoorBlock)) return false;
+        BlockPos lower = state.get(dev.doctor4t.wathe.block.SmallDoorBlock.HALF)
+                == net.minecraft.block.enums.DoubleBlockHalf.UPPER ? pos.down() : pos;
+        return world.getBlockEntity(lower) instanceof dev.doctor4t.wathe.block_entity.SmallDoorBlockEntity doorBe
+                && doorBe.isJammed();
+    }
+
     /**
      * Look up to 2 blocks straight ahead of the bot for a closed WATHE door
      * ({@link DoorPartBlock}) or vanilla {@link DoorBlock} with unobstructed LOS.
@@ -219,6 +230,9 @@ public final class NavTargets {
                 // Exterior TrainDoorBlocks are locked by WATHE while the train is moving (crowbar-only).
                 if (state.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
                         && dev.doctor4t.wathe.cca.TrainWorldComponent.KEY.get(world).getSpeed() > 0) {
+                    continue;
+                }
+                if (isJammedDoor(world, pos)) {
                     continue;
                 }
                 boolean isClosed = (state.getBlock() instanceof DoorPartBlock && !state.get(DoorPartBlock.OPEN))
@@ -331,6 +345,7 @@ public final class NavTargets {
      */
     public static boolean interactBlock(ServerPlayerEntity bot, BlockPos pos) {
         ServerWorld world = bot.getServerWorld();
+        if (!world.isChunkLoaded(pos)) return false;
         BlockState targetState = world.getBlockState(pos);
         if (targetState.getBlock() instanceof dev.doctor4t.wathe.block.TrainDoorBlock
                 && !targetState.get(DoorPartBlock.OPEN)
@@ -338,7 +353,9 @@ public final class NavTargets {
                 && !bot.getMainHandStack().isOf(dev.doctor4t.wathe.index.WatheItems.LOCKPICK)) {
             return false;
         }
-        if (!world.isChunkLoaded(pos)) return false;
+        if (isJammedDoor(world, pos)) {
+            return false;
+        }
         if (bot.getEyePos().squaredDistanceTo(pos.toCenterPos()) > 3.6 * 3.6) return false;
         if (!hasClearBlockSight(world, bot, pos)) return false;
         BlockState state = world.getBlockState(pos);
