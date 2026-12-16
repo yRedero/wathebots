@@ -83,19 +83,19 @@ public class BotPersonality {
                 quirk, gait, aggression, caution, curiosity, skill, steadiness, socialness, crazy);
     }
 
-    /** P5c: plain-English personality traits for LLM prompts (never raw float dumps). */
+    /** P5c: casual, everyday personality vibe tags for LLM prompts (never raw float dumps). */
     public String naturalTraits() {
         java.util.List<String> traits = new java.util.ArrayList<>(4);
-        traits.add(caution >= 0.65f ? "cautious" : (caution <= 0.35f ? "bold" : "steady"));
-        traits.add(curiosity >= 0.65f ? "observant" : (curiosity <= 0.35f ? "unbothered" : "alert"));
-        traits.add(socialness >= 0.65f ? "chatty" : (socialness <= 0.35f ? "quiet" : "casual"));
+        traits.add(caution >= 0.65f ? "careful" : (caution <= 0.35f ? "reckless" : "chill"));
+        traits.add(curiosity >= 0.65f ? "curious" : (curiosity <= 0.35f ? "zoned out" : "easygoing"));
+        traits.add(socialness >= 0.65f ? "chatty" : (socialness <= 0.35f ? "quiet" : "friendly"));
         switch (quirk) {
-            case PARANOID -> traits.add("suspicious");
+            case PARANOID -> traits.add("a bit jumpy");
             case NOSY -> traits.add("nosy");
-            case RUNNER -> traits.add("jumpy");
-            case SLOW -> traits.add("laid-back");
-            case SHARP -> traits.add("blunt");
-            case CALM -> traits.add("dry-humored");
+            case RUNNER -> traits.add("easily spooked");
+            case SLOW -> traits.add("super laid-back");
+            case SHARP -> traits.add("straightforward");
+            case CALM -> traits.add("jokey and relaxed");
         }
         return String.join(", ", traits);
     }

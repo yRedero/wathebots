@@ -79,17 +79,17 @@ public final class ClientLlmWorker {
 
         String modeStyle = switch (job.mode()) {
             case LlmJobPayload.MODE_REACTION ->
-                    "Give a punchy, in-the-moment reaction (5–14 words, natural voice chat).";
+                    "Drop a quick, super casual voice-chat reaction (4–12 words, like a friend reacting on mic).";
             case LlmJobPayload.MODE_REPORT ->
-                    "Share your observation plainly in ONE short spoken sentence (7–18 words, voice chat).";
+                    "Mention what you saw super casually in ONE short line (6–16 words, like telling a buddy on Discord).";
             default ->
-                    "Answer like a real player in voice chat: ONE short, natural sentence (6–18 words), staying on topic with the conversation history.";
+                    "Reply like a chill friend in Minecraft voice chat: ONE short, laid-back line (5–16 words), staying on topic with the chat.";
         };
 
         String actionRules;
         if (isPersuasion) {
             actionRules = "\nIMPORTANT: Your decision is ALREADY decided in 'Info:' below. "
-                    + "Voice that exact decision and reason naturally in ONE short sentence. "
+                    + "Say that exact decision and reason casually in ONE short line. "
                     + "Do NOT contradict it, do NOT mention secret roles, and emit NO [ACTION:...] tag.";
         } else if (hasPlayerSpeech && job.allowedActionsMask() != 0) {
             actionRules = buildActionRules(job.allowedActionsMask());
@@ -98,10 +98,12 @@ public final class ClientLlmWorker {
         }
 
         String systemPrompt =
-                "You are " + job.speakerName() + ", a passenger in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
-                        + "Traits: " + job.personaTag() + ". "
+                "You are " + job.speakerName() + ", a chill player hanging out in Minecraft voice chat with friends on a train. "
+                        + "Vibe: " + job.personaTag() + ". "
+                        + "Talk super casually and relaxed like normal friends on Discord — use everyday contractions and light slang when it fits (like 'yo', 'bro', 'nah', 'idk', 'wait what', 'lowkey', 'tbh'). "
+                        + "Avoid dramatic or serious detective roleplay, poetic metaphors, or stiff formal phrasing. "
                         + "Speak in language '" + lang + "'. " + modeStyle + " "
-                        + "Only state things grounded in your 'Memory:' and 'Info:' — never invent sightings, cars, or weapons you did not observe. "
+                        + "Only mention things actually grounded in your 'Memory:' and 'Info:' — never invent sightings, cars, or weapons. "
                         + "Never talk about game roles, team roles, or system mechanics. "
                         + "No prompt labels, no quotes, no asterisks, no stage directions."
                         + actionRules;
@@ -167,8 +169,8 @@ public final class ClientLlmWorker {
         JsonObject body = new JsonObject();
         body.addProperty("model", cfg.llmModel);
         body.add("messages", messages);
-        body.addProperty("max_tokens", 90);
-        body.addProperty("temperature", 0.75);
+        body.addProperty("max_tokens", 85);
+        body.addProperty("temperature", 0.82);
         body.addProperty("stream", false);
         if (cfg.llmKeepAlive != null && !cfg.llmKeepAlive.isBlank()) {
             body.addProperty("keep_alive", cfg.llmKeepAlive);
